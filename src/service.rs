@@ -1,6 +1,33 @@
 use sha2::{Digest, Sha256};
 use std::{env, path::Path, process::Command};
 
+fn warning_path(config: &Path) -> std::path::PathBuf {
+    let mut path = config.as_os_str().to_owned();
+    path.push(".missing-model.txt");
+    path.into()
+}
+
+pub fn warn_missing(config: &Path, message: &str) {
+    use std::{fs, io::Write};
+    let path = warning_path(config);
+    if fs::read_to_string(&path).is_ok_and(|old| old == message) {
+        return;
+    }
+    eprintln!("smi-agent: warning: {message}");
+    // The worker exits between probes; retain just the last warning so unchanged
+    // inventories don't fill the journal and headless tasks have readable guidance.
+    if let Some(dir) = path.parent()
+        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+        && tmp.write_all(message.as_bytes()).is_ok()
+    {
+        let _ = tmp.persist(path);
+    }
+}
+
+pub fn clear_warning(config: &Path) {
+    let _ = std::fs::remove_file(warning_path(config));
+}
+
 pub fn install(config: &Path) -> Result<(), String> {
     let config = std::path::absolute(config).map_err(|_| "cannot resolve configuration path")?;
     let exe = env::current_exe().map_err(|_| "cannot locate agent executable")?;
@@ -75,6 +102,12 @@ fn platform(name: &str, exe: &str, config: &str) -> Result<(), String> {
     write!(file,"[Unit]\nDescription=Sell My Inference worker\n\n[Service]\nExecStart={} service-worker {}\nRestart=on-failure\nRestartSec=15\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n",quote(&format!(":{exe}")),quote(config)).map_err(|_|"cannot write systemd unit")?;
     file.persist(dir.join(&unit))
         .map_err(|_| "cannot install systemd unit")?;
+    let timer = format!("{name}.timer");
+    let mut file =
+        tempfile::NamedTempFile::new_in(&dir).map_err(|_| "cannot stage systemd timer")?;
+    write!(file,"[Unit]\nDescription=Recheck model availability for {name}\n\n[Timer]\nOnUnitInactiveSec=15min\nAccuracySec=1s\nUnit={unit}\n\n[Install]\nWantedBy=timers.target\n").map_err(|_|"cannot write systemd timer")?;
+    file.persist(dir.join(&timer))
+        .map_err(|_| "cannot install systemd timer")?;
     checked(
         Command::new("loginctl").arg("enable-linger"),
         "enable user lingering (if denied, ask an administrator to run loginctl enable-linger for your user)",
@@ -86,6 +119,10 @@ fn platform(name: &str, exe: &str, config: &str) -> Result<(), String> {
     checked(
         Command::new("systemctl").args(["--user", "enable", &unit]),
         "enable worker at boot",
+    )?;
+    checked(
+        Command::new("systemctl").args(["--user", "enable", "--now", &timer]),
+        "enable model recheck timer",
     )?;
     checked(
         Command::new("systemctl").args(["--user", "restart", &unit]),
@@ -111,7 +148,7 @@ fn platform(name: &str, exe: &str, config: &str) -> Result<(), String> {
     let plist = format!("/Library/LaunchDaemons/{label}.plist");
     let domain = format!("system/{label}");
     let content = format!(
-        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>UserName</key><string>{}</string><key>ProgramArguments</key><array><string>{}</string><string>service-worker</string><string>{}</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>15</integer></dict></plist>",
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>UserName</key><string>{}</string><key>ProgramArguments</key><array><string>{}</string><string>service-worker</string><string>{}</string></array><key>RunAtLoad</key><true/><key>StartInterval</key><integer>900</integer><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>15</integer></dict></plist>",
         xml(&user),
         xml(exe),
         xml(config)

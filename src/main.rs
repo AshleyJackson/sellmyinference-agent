@@ -178,6 +178,28 @@ struct LocalBackend {
     models: Vec<String>,
 }
 
+// The router meters the canonical model ID; Ollama names the same model with a tag.
+fn ollama_tag(model: &str) -> &str {
+    match model {
+        "Qwen/Qwen4-35B-A3B" => "qwen4:35b-a3b",
+        other => other,
+    }
+}
+
+impl LocalBackend {
+    fn local_id<'a>(&'a self, wanted: &str) -> Option<&'a str> {
+        self.models
+            .iter()
+            .find(|m| m.as_str() == wanted)
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|m| self.provider == Provider::Ollama && m.as_str() == ollama_tag(wanted))
+            })
+            .map(String::as_str)
+    }
+}
+
 async fn bounded(mut resp: Response, max: usize) -> Result<Vec<u8>, Error> {
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err("response too large");
@@ -226,7 +248,11 @@ fn model_ids(body: &Value, provider: Provider) -> Vec<String> {
         .collect()
 }
 
-async fn detect_local(http: &Client, explicit: Option<&Url>) -> Result<LocalBackend, Error> {
+async fn detect_local(
+    http: &Client,
+    explicit: Option<&Url>,
+    wanted: &[String],
+) -> Option<LocalBackend> {
     let bases = if let Some(base) = explicit {
         vec![base.clone()]
     } else {
@@ -237,31 +263,41 @@ async fn detect_local(http: &Client, explicit: Option<&Url>) -> Result<LocalBack
             })
             .collect()
     };
+    let mut first = None;
     for base in bases {
         let ollama_url = base.join("api/tags").expect("constant path");
         if let Ok((200, body)) = get_json(http, ollama_url, 256 * 1024).await {
             let models = model_ids(&body, Provider::Ollama);
             if !models.is_empty() || body.get("models").is_some() {
-                return Ok(LocalBackend {
+                let backend = LocalBackend {
                     chat: base.join("api/chat").expect("constant path"),
                     provider: Provider::Ollama,
                     models,
-                });
+                };
+                if wanted.is_empty() || wanted.iter().any(|m| backend.local_id(m).is_some()) {
+                    return Some(backend);
+                }
+                first.get_or_insert(backend);
+                continue;
             }
         }
         let models_url = base.join("v1/models").expect("constant path");
         if let Ok((200, body)) = get_json(http, models_url, 256 * 1024).await {
             let models = model_ids(&body, Provider::OpenAi);
             if !models.is_empty() || body.get("data").is_some() {
-                return Ok(LocalBackend {
+                let backend = LocalBackend {
                     chat: base.join("v1/chat/completions").expect("constant path"),
                     provider: Provider::OpenAi,
                     models,
-                });
+                };
+                if wanted.is_empty() || wanted.iter().any(|m| backend.local_id(m).is_some()) {
+                    return Some(backend);
+                }
+                first.get_or_insert(backend);
             }
         }
     }
-    Err("no supported local inference server found")
+    first
 }
 
 async fn wanted_models(http: &Client, url: Url) -> Result<Vec<String>, Error> {
@@ -291,9 +327,6 @@ async fn wanted_models(http: &Client, url: Url) -> Result<Vec<String>, Error> {
         if !result.iter().any(|existing| existing == model) {
             result.push(model.to_owned());
         }
-    }
-    if result.is_empty() {
-        return Err("wanted-model catalog is empty");
     }
     Ok(result)
 }
@@ -410,7 +443,12 @@ async fn forward(
         return (400, error("unsupported chat request"));
     }
     let request = if backend.provider == Provider::Ollama {
-        ollama_request(body, &cfg.model)
+        ollama_request(
+            body,
+            backend
+                .local_id(&cfg.model)
+                .expect("selected from local inventory"),
+        )
     } else {
         body.clone()
     };
@@ -485,6 +523,45 @@ async fn cycle(
     Ok(true)
 }
 
+fn unavailable(
+    models: &[String],
+    backend: Option<&LocalBackend>,
+    config: Option<&std::path::Path>,
+) -> Result<(), Error> {
+    let mut warning = if let Some(model) = models.first() {
+        let available = backend
+            .map(|b| b.models.join(", "))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(none)".into());
+        let command = match backend.map(|b| b.provider) {
+            Some(Provider::Ollama) if ollama_tag(model) != model => format!(
+                "run `ollama pull {}` on the detected Ollama server",
+                ollama_tag(model)
+            ),
+            Some(Provider::Ollama) => format!(
+                "for a published Ollama tag run `ollama pull -- '{model}'`; otherwise configure a backend serving that exact model ID"
+            ),
+            _ => format!(
+                "for vLLM, run `vllm serve --host 127.0.0.1 -- '{model}'` on the configured inference host"
+            ),
+        };
+        format!(
+            "wanted: {}; available: {available}; {command}",
+            models.join(", ")
+        )
+    } else {
+        "the wanted-model catalog is empty; no model needs to be downloaded".into()
+    };
+    if let Some(path) = config {
+        warning.push_str("; next service check in 15 minutes");
+        service::warn_missing(path, &warning);
+        Ok(())
+    } else {
+        eprintln!("smi-agent: warning: {warning}");
+        Err("no wanted model is loaded locally")
+    }
+}
+
 async fn run(check: bool, config: Option<&std::path::Path>) -> Result<(), Error> {
     let mut cfg = match config {
         Some(path) => setup::worker_config(path)?,
@@ -505,36 +582,31 @@ async fn run(check: bool, config: Option<&std::path::Path>) -> Result<(), Error>
         println!("Router health check passed.");
     }
     let wanted = wanted_models(if check { &probe } else { &router }, cfg.wanted.clone()).await?;
-    let backend = detect_local(if check { &probe } else { &local }, cfg.local.as_ref()).await?;
+    if wanted.is_empty() {
+        return unavailable(&wanted, None, config);
+    }
     if let Some(preferred) = cfg.preferred_model.as_deref()
         && !wanted.iter().any(|model| model == preferred)
     {
         return Err("SMI_MODEL is not in the wanted-model catalog");
     }
-    cfg.model = if let Some(preferred) = &cfg.preferred_model {
-        if backend.models.contains(preferred) {
-            preferred.clone()
-        } else {
-            String::new()
-        }
-    } else {
-        wanted
+    let candidates = cfg
+        .preferred_model
+        .as_ref()
+        .map(std::slice::from_ref)
+        .unwrap_or(&wanted);
+    let backend = detect_local(&probe, cfg.local.as_ref(), candidates).await;
+    let Some((backend, model)) = backend.as_ref().and_then(|b| {
+        candidates
             .iter()
-            .find(|model| backend.models.contains(model))
-            .cloned()
-            .unwrap_or_default()
+            .find(|m| b.local_id(m).is_some())
+            .map(|m| (b, m))
+    }) else {
+        return unavailable(candidates, backend.as_ref(), config);
     };
-    if cfg.model.is_empty() {
-        eprintln!(
-            "smi-agent: wanted models not loaded locally; wanted: {}; available: {}; load one of the wanted models and restart the agent.",
-            wanted.join(", "),
-            if backend.models.is_empty() {
-                "(none)".into()
-            } else {
-                backend.models.join(", ")
-            }
-        );
-        return Err("no wanted model is loaded locally");
+    cfg.model = model.clone();
+    if let Some(path) = config {
+        service::clear_warning(path);
     }
     eprintln!(
         "smi-agent: detected {} and selected model {}",
@@ -551,7 +623,7 @@ async fn run(check: bool, config: Option<&std::path::Path>) -> Result<(), Error>
     }
     let mut delay = 1;
     loop {
-        match cycle(&router, &local, &cfg, &backend).await {
+        match cycle(&router, &local, &cfg, backend).await {
             Ok(worked) => {
                 delay = 1;
                 if !worked {
@@ -608,7 +680,9 @@ async fn stats() -> Result<(), Error> {
         .or_else(|| saved.get("SMI_LOCAL_URL").cloned())
         .map(|s| local_origin(&s))
         .transpose()?;
-    let backend = detect_local(&client(5)?, origin.as_ref()).await?;
+    let backend = detect_local(&client(5)?, origin.as_ref(), &[])
+        .await
+        .ok_or("no supported local inference server found")?;
     println!(
         "Provider: {}\nEndpoint: {}\nAvailable models: {}",
         if backend.provider == Provider::Ollama {

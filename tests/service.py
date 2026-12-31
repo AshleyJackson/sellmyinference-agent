@@ -44,7 +44,11 @@ printf '%s %s\\n' "${0##*/}" "$*" >> "$CALLS"
         unit, = units.glob("*.service")
         assert calls.read_text().splitlines() == [
             "loginctl enable-linger", "systemctl --user daemon-reload",
-            f"systemctl --user enable {unit.name}", f"systemctl --user restart {unit.name}"]
+            f"systemctl --user enable {unit.name}", f"systemctl --user enable --now {unit.stem}.timer",
+            f"systemctl --user restart {unit.name}"]
+        timer=unit.with_suffix(".timer").read_text()
+        assert f"Unit={unit.name}" in timer and "OnUnitInactiveSec=15min" in timer
+        assert "WantedBy=timers.target" in timer
         assert config.read_bytes() == original
         definition = unit.read_text()
         assert "WantedBy=default.target" in definition and "fixture-only" not in definition

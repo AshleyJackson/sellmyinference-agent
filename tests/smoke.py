@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 base = {"model": "m", "messages": [{"role": "user", "content": "hello"}]}
 assistant = {"role": "assistant", "content": "hi"}
 completion = {"choices": [{"message": assistant, "finish_reason": "stop"}], "model": "m"}
+native_model = "m"
 ollama = {"message": assistant, "done": True, "eval_count": 999}
 ollama_cases = [
     ({**ollama, "done_reason": "stop"}, "stop"),
@@ -56,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, b"ok")
             if self.path != "/api/models/wanted":
                 return self.reply(404, b"{}")
-            return self.reply(200, b'{"models":["m"]}', Content_Type="application/json")
+            return self.reply(200, json.dumps({"models": self.server.models}).encode(), Content_Type="application/json")
         if self.server.ollama:
             if self.path != "/api/tags":
                 return self.reply(404, b"{}")
@@ -75,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.is_router:
                 assert self.headers["Authorization"] == "Bearer fake-token"
                 if self.path == "/agent/poll":
-                    assert obj == {"model": "m"}
+                    assert obj == {"model": base["model"]}
                     polls += 1
                     if polls == 1 or len(results) == len(jobs):
                         return self.reply(204)
@@ -98,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.server.ollama:
                 assert self.path == "/api/chat"
                 assert self.headers.get("Authorization") is None
-                assert obj == {"model":"m","messages":base["messages"],"stream":False}
+                assert obj == {"model":native_model,"messages":base["messages"],"stream":False}
                 local_calls.append(obj)
                 self.reply(200, json.dumps(ollama_cases[len(local_calls) - 1][0]).encode())
             else:
@@ -122,7 +123,7 @@ with ExitStack() as stack:
         s = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         s.is_router = router
         s.ollama = ollama
-        s.models = models or ["m"]
+        s.models = ["m"] if models is None else models
         threading.Thread(target=s.serve_forever, daemon=True).start()
         stack.callback(s.shutdown)
         return f"http://127.0.0.1:{s.server_port}"
@@ -200,4 +201,35 @@ with ExitStack() as stack:
     missing = subprocess.run(sys.argv[1:], env=missing_settings, timeout=5, capture_output=True)
     assert missing.returncode == 2
     assert b"wanted: m" in missing.stderr and b"available: other" in missing.stderr, missing.stderr
+
+    qwen = "Qwen/Qwen4-35B-A3B"
+    cfg = json.loads(config.read_text())
+    cfg.pop("SMI_MODEL")
+    cfg["SMI_WANTED_MODELS_URL"] = server(True, models=[qwen]) + "/api/models/wanted"
+    inventory=["centcom:latest", "qwen4:latest"]
+    cfg["SMI_LOCAL_URL"] = server(False, ollama=True, models=inventory)
+    cfg["SMI_ROUTER_URL"] = server(True, ollama=True)
+    config.write_text(json.dumps(cfg))
+    idle = cli("service-worker", str(config))
+    assert idle.returncode == 0, idle.stderr
+    assert qwen in idle.stderr and "ollama pull qwen4:35b-a3b" in idle.stderr
+    assert "15 minutes" in idle.stderr and len(idle.stderr.splitlines()) == 1
+    quiet = cli("service-worker", str(config))
+    assert quiet.returncode == 0 and not quiet.stderr
+    assert polls == 0 and not local_calls
+    warning=Path(str(config)+".missing-model.txt")
+    assert qwen in warning.read_text()
+    base={**base, "model":qwen}
+    jobs=[(base,200)]
+    native_model="qwen4:35b-a3b"
+    inventory.append(native_model)
+    proc=subprocess.Popen([*sys.argv[1:],"service-worker",str(config)],env=clean)
+    try:
+        assert done.wait(10), "recheck did not resume serving"
+        if errors: raise errors[0]
+        assert len(results)==1 and local_calls[0]["model"]==native_model
+        assert not warning.exists()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
 print("PASS: model-only polling, OpenAI-compatible, Ollama, and missing model")

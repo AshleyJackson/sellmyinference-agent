@@ -102,9 +102,15 @@ export SMI_INSTANCE_TOKEN
 
 1. At startup, the agent reads the public wanted-model catalog, detects a
    local server and chooses an exact model ID that appears in both lists. If no
-   wanted model is loaded, it prints the wanted and available IDs and exits.
-   Load one of the wanted models and restart the agent. `SMI_MODEL`, when set,
-   must be both wanted and available.
+   wanted model is loaded, a standalone run prints the wanted and available IDs
+   with a provider-specific load command (for example `ollama pull`) and exits
+   nonzero; a managed service run prints that warning once, exits cleanly, and
+   the supervisor rechecks every 15 minutes, resuming on its own once a wanted
+   model is loaded. The latest warning is kept in
+   `CONFIG.missing-model.txt` next to the config and removed when serving
+   resumes. `SMI_MODEL`, when set, must be both wanted and available. When the
+   catalog lists `Qwen/Qwen4-35B-A3B`, an Ollama server satisfies it with the
+   `qwen4:35b-a3b` tag.
 2. Authenticated `POST /agent/poll` advertises only `{model}`. HTTP 204 means
    idle. HTTP 200 contains `{id,body}`. The next poll starts only after the job
    and its result submission finish. Router requests time out after 60 seconds.
@@ -149,20 +155,25 @@ the same worker rather than creating another. `--force` replaces the saved confi
 For another instance, use a different `SMI_CONFIG_FILE` and token.
 
 - **Linux:** Uses a systemd **user** service and enables lingering for the user
-  so the manager starts at boot. Run setup as the seller, not root. If policy
+  so the manager starts at boot, plus a `NAME.timer` that reruns the worker
+  15 minutes after it goes inactive so a missing model is rechecked. Run setup
+  as the seller, not root. If policy
   blocks lingering, ask an administrator to run `loginctl enable-linger USER`,
   then retry in the seller's login session. Use `systemctl --user status NAME`
   or `journalctl --user -u NAME` to inspect it. To remove it, run
-  `systemctl --user disable --now NAME`, remove its `.service` file from
+  `systemctl --user disable --now NAME NAME.timer`, remove its `.service`
+  and `.timer` files from
   `~/.config/systemd/user` (or `$XDG_CONFIG_HOME/systemd/user`), then run
   `systemctl --user daemon-reload`. Lingering is account-wide; don't disable
   it if other services rely on it.
 - **macOS:** Setup requests `sudo` to register a system LaunchDaemon in
-  `/Library/LaunchDaemons`; the worker runs as the invoking user. Run setup
+  `/Library/LaunchDaemons`; the worker runs as the invoking user and is
+  relaunched every 15 minutes so a missing model is rechecked. Run setup
   without `sudo`. To remove it, run `sudo launchctl bootout system/LABEL` and
   remove `/Library/LaunchDaemons/LABEL.plist`.
 - **Windows:** Run setup from an elevated terminal **as the same Windows user**.
-  Task Scheduler runs the worker at system startup under that account with
+  Task Scheduler runs the worker at system startup and every 15 minutes
+  thereafter under that account with
   limited privileges, without storing a logon password. Keep the config and
   binary on a local, non-EFS-encrypted drive available before login. Inspect with
   `Get-ScheduledTaskInfo -TaskName NAME`. To remove, use
