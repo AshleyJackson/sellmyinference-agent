@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-agent:
+    name: Seller agent / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: target/debug/smi-agent
+          - os: macos-latest
+            binary: target/debug/smi-agent
+          - os: windows-latest
+            binary: target/debug/smi-agent.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Format and lint
+        if: runner.os == 'Linux'
+        run: |
+          rustup component add --toolchain stable rustfmt clippy
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --locked
+      - name: Exercise the native agent binary
+        run: python tests/smoke.py ${{ matrix.binary }}
