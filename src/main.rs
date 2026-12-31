@@ -19,6 +19,7 @@ struct Config {
     auth: HeaderValue,
     preferred_model: Option<String>,
     model: String,
+    native_model: String,
 }
 
 fn endpoint(raw: &str, local: bool) -> Result<Url, Error> {
@@ -146,6 +147,7 @@ impl Config {
             auth,
             preferred_model,
             model: String::new(),
+            native_model: String::new(),
         })
     }
 }
@@ -178,25 +180,45 @@ struct LocalBackend {
     models: Vec<String>,
 }
 
-// The router meters the canonical model ID; Ollama names the same model with a tag.
-fn ollama_tag(model: &str) -> &str {
-    match model {
-        "Qwen/Qwen4-35B-A3B" => "qwen4:35b-a3b",
-        other => other,
+// The router meters the canonical model ID; each local server may name the same
+// weights differently. The catalog declares known per-provider names, and for
+// Ollama a lowercase name:size tag is guessed from org/Name-Variant IDs.
+#[derive(Default)]
+struct Catalog {
+    models: Vec<String>,
+    aliases: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+}
+
+impl Catalog {
+    fn alias(&self, wanted: &str, provider: &str) -> Option<&str> {
+        self.aliases.get(wanted)?.get(provider).map(String::as_str)
+    }
+
+    fn any_alias<'a>(&'a self, wanted: &'a str) -> impl Iterator<Item = &'a str> {
+        self.aliases
+            .get(wanted)
+            .into_iter()
+            .flat_map(|providers| providers.values().map(String::as_str))
     }
 }
 
+fn ollama_guess(canonical: &str) -> Option<String> {
+    let name = canonical.rsplit_once('/')?.1;
+    let guess = name.to_ascii_lowercase().replacen('-', ":", 1);
+    (valid_model(&guess) && guess != canonical).then_some(guess)
+}
+
 impl LocalBackend {
-    fn local_id<'a>(&'a self, wanted: &str) -> Option<&'a str> {
-        self.models
-            .iter()
-            .find(|m| m.as_str() == wanted)
-            .or_else(|| {
-                self.models
-                    .iter()
-                    .find(|m| self.provider == Provider::Ollama && m.as_str() == ollama_tag(wanted))
-            })
-            .map(String::as_str)
+    fn local_id<'a>(&'a self, wanted: &str, catalog: &Catalog) -> Option<&'a str> {
+        let guess = ollama_guess(wanted);
+        let accepted = |local: &&String| {
+            local.as_str() == wanted
+                || catalog
+                    .any_alias(wanted)
+                    .any(|alias| alias == local.as_str())
+                || (self.provider == Provider::Ollama && guess.as_deref() == Some(local.as_str()))
+        };
+        self.models.iter().find(accepted).map(String::as_str)
     }
 }
 
@@ -251,6 +273,7 @@ fn model_ids(body: &Value, provider: Provider) -> Vec<String> {
 async fn detect_local(
     http: &Client,
     explicit: Option<&Url>,
+    catalog: &Catalog,
     wanted: &[String],
 ) -> Option<LocalBackend> {
     let bases = if let Some(base) = explicit {
@@ -274,7 +297,11 @@ async fn detect_local(
                     provider: Provider::Ollama,
                     models,
                 };
-                if wanted.is_empty() || wanted.iter().any(|m| backend.local_id(m).is_some()) {
+                if wanted.is_empty()
+                    || wanted
+                        .iter()
+                        .any(|m| backend.local_id(m, catalog).is_some())
+                {
                     return Some(backend);
                 }
                 first.get_or_insert(backend);
@@ -290,7 +317,11 @@ async fn detect_local(
                     provider: Provider::OpenAi,
                     models,
                 };
-                if wanted.is_empty() || wanted.iter().any(|m| backend.local_id(m).is_some()) {
+                if wanted.is_empty()
+                    || wanted
+                        .iter()
+                        .any(|m| backend.local_id(m, catalog).is_some())
+                {
                     return Some(backend);
                 }
                 first.get_or_insert(backend);
@@ -300,7 +331,7 @@ async fn detect_local(
     first
 }
 
-async fn wanted_models(http: &Client, url: Url) -> Result<Vec<String>, Error> {
+async fn wanted_models(http: &Client, url: Url) -> Result<Catalog, Error> {
     let response = http
         .get(url)
         .send()
@@ -328,7 +359,40 @@ async fn wanted_models(http: &Client, url: Url) -> Result<Vec<String>, Error> {
             result.push(model.to_owned());
         }
     }
-    Ok(result)
+    let mut aliases = std::collections::HashMap::new();
+    if let Some(table) = body.get("aliases") {
+        let table = table.as_object().ok_or("invalid wanted-model catalog")?;
+        for (model, providers) in table {
+            if !result.iter().any(|m| m == model) {
+                return Err("invalid wanted-model catalog");
+            }
+            let providers = providers
+                .as_object()
+                .ok_or("invalid wanted-model catalog")?;
+            if providers.len() > 8 {
+                return Err("invalid wanted-model catalog");
+            }
+            let mut entry = std::collections::HashMap::new();
+            for (provider, alias) in providers {
+                let alias = alias.as_str().ok_or("invalid wanted-model catalog")?;
+                if provider.is_empty()
+                    || provider.len() > 32
+                    || !provider
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                    || !valid_model(alias)
+                {
+                    return Err("invalid wanted-model catalog");
+                }
+                entry.insert(provider.clone(), alias.to_owned());
+            }
+            aliases.insert(model.clone(), entry);
+        }
+    }
+    Ok(Catalog {
+        models: result,
+        aliases,
+    })
 }
 
 fn allowed(body: &Value, model: &str) -> bool {
@@ -443,12 +507,11 @@ async fn forward(
         return (400, error("unsupported chat request"));
     }
     let request = if backend.provider == Provider::Ollama {
-        ollama_request(
-            body,
-            backend
-                .local_id(&cfg.model)
-                .expect("selected from local inventory"),
-        )
+        ollama_request(body, &cfg.native_model)
+    } else if cfg.native_model != cfg.model {
+        let mut aliased = body.clone();
+        aliased["model"] = json!(cfg.native_model);
+        aliased
     } else {
         body.clone()
     };
@@ -527,6 +590,7 @@ fn unavailable(
     models: &[String],
     backend: Option<&LocalBackend>,
     config: Option<&std::path::Path>,
+    catalog: &Catalog,
 ) -> Result<(), Error> {
     let mut warning = if let Some(model) = models.first() {
         let available = backend
@@ -534,16 +598,28 @@ fn unavailable(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "(none)".into());
         let command = match backend.map(|b| b.provider) {
-            Some(Provider::Ollama) if ollama_tag(model) != model => format!(
-                "run `ollama pull {}` on the detected Ollama server",
-                ollama_tag(model)
-            ),
-            Some(Provider::Ollama) => format!(
-                "for a published Ollama tag run `ollama pull -- '{model}'`; otherwise configure a backend serving that exact model ID"
-            ),
-            _ => format!(
-                "for vLLM, run `vllm serve --host 127.0.0.1 -- '{model}'` on the configured inference host"
-            ),
+            Some(Provider::Ollama) => {
+                let tag = catalog
+                    .alias(model, "ollama")
+                    .map(str::to_owned)
+                    .or_else(|| ollama_guess(model));
+                match tag {
+                    Some(tag) => {
+                        format!("run `ollama pull {tag}` on the detected Ollama server")
+                    }
+                    None => format!(
+                        "for a published Ollama tag run `ollama pull -- '{model}'`; otherwise configure a backend serving that exact model ID"
+                    ),
+                }
+            }
+            _ => match catalog.alias(model, "lmstudio") {
+                Some(alias) => format!(
+                    "run `lms get {alias}` with LM Studio, or `vllm serve --host 127.0.0.1 -- '{model}'` with vLLM"
+                ),
+                None => format!(
+                    "for vLLM, run `vllm serve --host 127.0.0.1 -- '{model}'` on the configured inference host"
+                ),
+            },
         };
         format!(
             "wanted: {}; available: {available}; {command}",
@@ -581,9 +657,10 @@ async fn run(check: bool, config: Option<&std::path::Path>) -> Result<(), Error>
         }
         println!("Router health check passed.");
     }
-    let wanted = wanted_models(if check { &probe } else { &router }, cfg.wanted.clone()).await?;
+    let catalog = wanted_models(if check { &probe } else { &router }, cfg.wanted.clone()).await?;
+    let wanted = &catalog.models;
     if wanted.is_empty() {
-        return unavailable(&wanted, None, config);
+        return unavailable(wanted, None, config, &catalog);
     }
     if let Some(preferred) = cfg.preferred_model.as_deref()
         && !wanted.iter().any(|model| model == preferred)
@@ -594,17 +671,21 @@ async fn run(check: bool, config: Option<&std::path::Path>) -> Result<(), Error>
         .preferred_model
         .as_ref()
         .map(std::slice::from_ref)
-        .unwrap_or(&wanted);
-    let backend = detect_local(&probe, cfg.local.as_ref(), candidates).await;
+        .unwrap_or(wanted);
+    let backend = detect_local(&probe, cfg.local.as_ref(), &catalog, candidates).await;
     let Some((backend, model)) = backend.as_ref().and_then(|b| {
         candidates
             .iter()
-            .find(|m| b.local_id(m).is_some())
+            .find(|m| b.local_id(m, &catalog).is_some())
             .map(|m| (b, m))
     }) else {
-        return unavailable(candidates, backend.as_ref(), config);
+        return unavailable(candidates, backend.as_ref(), config, &catalog);
     };
     cfg.model = model.clone();
+    cfg.native_model = backend
+        .local_id(model, &catalog)
+        .expect("selected from local inventory")
+        .to_owned();
     if let Some(path) = config {
         service::clear_warning(path);
     }
@@ -680,7 +761,7 @@ async fn stats() -> Result<(), Error> {
         .or_else(|| saved.get("SMI_LOCAL_URL").cloned())
         .map(|s| local_origin(&s))
         .transpose()?;
-    let backend = detect_local(&client(5)?, origin.as_ref(), &[])
+    let backend = detect_local(&client(5)?, origin.as_ref(), &Catalog::default(), &[])
         .await
         .ok_or("no supported local inference server found")?;
     println!(
@@ -756,6 +837,48 @@ mod tests {
         assert!(!valid_model("model with spaces"));
     }
 
+    #[test]
+    fn matches_aliases_and_guesses_ollama_tags() {
+        let catalog = Catalog {
+            models: vec!["Qwen/Qwen4-35B-A3B".into(), "acme/custom".into()],
+            aliases: [(
+                "acme/custom".to_owned(),
+                [("ollama".to_owned(), "acme-custom:latest".to_owned())]
+                    .into_iter()
+                    .collect(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let backend = |provider, models: &[&str]| LocalBackend {
+            chat: Url::parse("http://127.0.0.1:11434/api/chat").unwrap(),
+            provider,
+            models: models.iter().map(|m| m.to_string()).collect(),
+        };
+        let ollama = backend(Provider::Ollama, &["qwen4:35b-a3b", "acme-custom:latest"]);
+        assert_eq!(
+            ollama.local_id("Qwen/Qwen4-35B-A3B", &catalog),
+            Some("qwen4:35b-a3b")
+        );
+        assert_eq!(
+            ollama.local_id("acme/custom", &catalog),
+            Some("acme-custom:latest")
+        );
+        let openai = backend(Provider::OpenAi, &["qwen4:35b-a3b", "acme-custom:latest"]);
+        assert_eq!(openai.local_id("Qwen/Qwen4-35B-A3B", &catalog), None);
+        assert_eq!(
+            openai.local_id("acme/custom", &catalog),
+            Some("acme-custom:latest")
+        );
+        let empty = backend(Provider::Ollama, &["qwen4:latest"]);
+        assert_eq!(empty.local_id("Qwen/Qwen4-35B-A3B", &catalog), None);
+        assert_eq!(
+            ollama_guess("Qwen/Qwen4-35B-A3B").as_deref(),
+            Some("qwen4:35b-a3b")
+        );
+        assert_eq!(ollama_guess("noorg"), None);
+        assert_eq!(ollama_guess("org/NoDash").as_deref(), Some("nodash"));
+    }
     #[test]
     fn rejects_incomplete_or_unsupported_ollama_output() {
         let message = json!({"role":"assistant","content":"hi"});

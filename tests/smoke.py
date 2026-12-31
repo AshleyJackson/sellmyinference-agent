@@ -57,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, b"ok")
             if self.path != "/api/models/wanted":
                 return self.reply(404, b"{}")
-            return self.reply(200, json.dumps({"models": self.server.models}).encode(), Content_Type="application/json")
+            return self.reply(200, json.dumps({"models": self.server.models, "aliases": self.server.aliases}).encode(),
+                              Content_Type="application/json")
         if self.server.ollama:
             if self.path != "/api/tags":
                 return self.reply(404, b"{}")
@@ -119,11 +120,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 with ExitStack() as stack:
-    def server(router, *, ollama=False, models=None):
+    def server(router, *, ollama=False, models=None, aliases=None):
         s = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         s.is_router = router
         s.ollama = ollama
         s.models = ["m"] if models is None else models
+        s.aliases = {} if aliases is None else aliases
         threading.Thread(target=s.serve_forever, daemon=True).start()
         stack.callback(s.shutdown)
         return f"http://127.0.0.1:{s.server_port}"
@@ -232,4 +234,33 @@ with ExitStack() as stack:
     finally:
         proc.terminate()
         proc.wait(timeout=3)
-print("PASS: model-only polling, OpenAI-compatible, Ollama, and missing model")
+
+    acme = "Acme/Custom-7B"
+    alias = "acme-custom-7b:free"
+    polls = 0
+    results = []
+    local_calls = []
+    done = threading.Event()
+    cfg["SMI_WANTED_MODELS_URL"] = server(True, models=[acme], aliases={acme: {"ollama": alias}}) + "/api/models/wanted"
+    inventory2 = ["qwen4:35b-a3b"]
+    cfg["SMI_LOCAL_URL"] = server(False, ollama=True, models=inventory2)
+    cfg["SMI_ROUTER_URL"] = server(True, ollama=True)
+    config.write_text(json.dumps(cfg))
+    missing_alias = cli("service-worker", str(config))
+    assert missing_alias.returncode == 0, missing_alias.stderr
+    assert f"ollama pull {alias}" in missing_alias.stderr, missing_alias.stderr
+    assert "custom:7b" not in missing_alias.stderr
+    base = {**base, "model": acme}
+    jobs = [(base, 200)]
+    native_model = alias
+    inventory2.append(alias)
+    proc = subprocess.Popen([*sys.argv[1:], "service-worker", str(config)], env=clean)
+    try:
+        assert done.wait(10), "alias match did not resume serving"
+        if errors: raise errors[0]
+        assert len(results) == 1 and local_calls[0]["model"] == alias
+        assert not warning.exists()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+print("PASS: model-only polling, OpenAI-compatible, Ollama, aliases, and missing model")

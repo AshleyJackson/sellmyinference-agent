@@ -101,23 +101,29 @@ export SMI_INSTANCE_TOKEN
 ### Operation
 
 1. At startup, the agent reads the public wanted-model catalog, detects a
-   local server and chooses an exact model ID that appears in both lists. If no
-   wanted model is loaded, a standalone run prints the wanted and available IDs
+   local server and chooses a wanted model the local inventory can serve. The
+   catalog lists canonical IDs; a local model counts as a match when its name
+   equals the canonical ID, equals a provider alias the catalog declares for
+   it (for example `{"ollama":"qwen4:35b-a3b"}`), or, on Ollama only, equals
+   the lowercase `name:size` tag guessed from an `org/Name-Variant` ID. A
+   local name that matches nothing is ignored, so a lookalike finetune never
+   serves under the wanted ID. If no wanted model is loaded, a standalone run
+   prints the wanted and available IDs
    with a provider-specific load command (for example `ollama pull`) and exits
    nonzero; a managed service run prints that warning once, exits cleanly, and
    the supervisor rechecks every 15 minutes, resuming on its own once a wanted
    model is loaded. The latest warning is kept in
    `CONFIG.missing-model.txt` next to the config and removed when serving
-   resumes. `SMI_MODEL`, when set, must be both wanted and available. When the
-   catalog lists `Qwen/Qwen4-35B-A3B`, an Ollama server satisfies it with the
-   `qwen4:35b-a3b` tag.
+   resumes. `SMI_MODEL`, when set, must be both wanted and available.
 2. Authenticated `POST /agent/poll` advertises only `{model}`. HTTP 204 means
    idle. HTTP 200 contains `{id,body}`. The next poll starts only after the job
    and its result submission finish. Router requests time out after 60 seconds.
 3. Ollama is detected through `/api/tags` and receives native nonstreaming
    requests at `/api/chat`. vLLM, SGLang and other OpenAI-compatible servers
    are detected through `/v1/models` and receive requests at
-   `/v1/chat/completions`. The local request timeout is 50 seconds. Neither
+   `/v1/chat/completions`. When the match came from an alias, the forwarded
+   request carries the local name while the router still meters the canonical
+   ID. The local request timeout is 50 seconds. Neither
    client follows redirects or uses proxies. The token is never sent locally.
 4. Authenticated `POST /agent/result` sends `{id,status,body}`. The router
    meters usage independently of the agent. Invalid jobs
