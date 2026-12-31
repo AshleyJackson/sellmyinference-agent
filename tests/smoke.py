@@ -11,7 +11,17 @@ from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 base = {"model": "m", "messages": [{"role": "user", "content": "hello"}]}
-completion = {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+assistant = {"role": "assistant", "content": "hi"}
+completion = {"choices": [{"message": assistant, "finish_reason": "stop"}], "model": "m"}
+ollama = {"message": assistant, "done": True, "eval_count": 999}
+ollama_cases = [
+    ({**ollama, "done_reason": "stop"}, "stop"),
+    ({**ollama, "done_reason": "length"}, "length"),
+    (ollama, "length"),
+    ({**ollama, "done": False, "done_reason": "stop"}, None),
+    ({**ollama, "done_reason": "load"}, None),
+    ({**ollama, "message": {**assistant, "tool_calls": [{}]}}, None),
+]
 jobs = [
     (base, 200),
     ({**base, "stream": True}, 400),
@@ -65,16 +75,22 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.is_router:
                 assert self.headers["Authorization"] == "Bearer fake-token"
                 if self.path == "/agent/poll":
-                    assert obj == {"model": "m", "rate": 3600000000}
+                    assert obj == {"model": "m"}
                     polls += 1
                     if polls == 1 or len(results) == len(jobs):
                         return self.reply(204)
                     assert polls == len(results) + 2, "overlapping polls"
                     return self.reply(200, json.dumps({"id": str(len(results)), "body": jobs[len(results)][0]}).encode())
                 assert self.path == "/agent/result"
+                assert set(obj) == {"id", "status", "body"}
                 idx = len(results)
                 assert obj["id"] == str(idx) and obj["status"] == jobs[idx][1], obj
-                assert obj["body"] == completion if obj["status"] == 200 else "error" in obj["body"]
+                if obj["status"] != 200:
+                    assert "error" in obj["body"]
+                elif self.server.ollama:
+                    assert obj["body"] == {"choices": [{"message": assistant, "finish_reason": ollama_cases[idx][1]}]}
+                else:
+                    assert obj["body"] == completion
                 results.append(obj)
                 self.reply(204)
                 if len(results) == len(jobs):
@@ -84,7 +100,7 @@ class Handler(BaseHTTPRequestHandler):
                 assert self.headers.get("Authorization") is None
                 assert obj == {"model":"m","messages":base["messages"],"stream":False}
                 local_calls.append(obj)
-                self.reply(200, b'{"message":{"content":"hi"},"done":true}')
+                self.reply(200, json.dumps(ollama_cases[len(local_calls) - 1][0]).encode())
             else:
                 assert self.path == "/v1/chat/completions"
                 assert self.headers.get("Authorization") is None
@@ -117,34 +133,33 @@ with ExitStack() as stack:
     saved = dict(clean, SMI_CONFIG_FILE=str(config))
     settings = dict(saved, SMI_ROUTER_URL=server(True), SMI_LOCAL_URL=server(False),
                     SMI_WANTED_MODELS_URL=catalog + "/api/models/wanted",
-                    SMI_INSTANCE_TOKEN="fake-token", SMI_RATE="3600000000", SMI_MODEL="m",
+                    SMI_INSTANCE_TOKEN="fake-token", SMI_MODEL="m",
                     HTTP_PROXY="http://127.0.0.1:1", ALL_PROXY="http://127.0.0.1:1", NO_PROXY="")
-    for rate in ["0", "-1", "1.1", "3600000001"]:
-        bad = subprocess.run(sys.argv[1:], env={**settings, "SMI_RATE": rate}, timeout=3, capture_output=True)
-        assert bad.returncode == 2 and b"SMI_RATE" in bad.stderr, bad
+
     def cli(*args, input=None, env=saved):
         return subprocess.run([*sys.argv[1:], *args], input=input, env=env, text=True,
                               capture_output=True, timeout=5)
 
     assert "smi-agent install" in cli().stderr
-    answers = "\n".join([settings[key] for key in ("SMI_INSTANCE_TOKEN", "SMI_ROUTER_URL",
-                        "SMI_WANTED_MODELS_URL", "SMI_RATE", "SMI_LOCAL_URL", "SMI_MODEL")]) + "\n"
-    installed = cli("install", input=answers)
+    keys = ("SMI_INSTANCE_TOKEN", "SMI_ROUTER_URL", "SMI_WANTED_MODELS_URL", "SMI_LOCAL_URL", "SMI_MODEL")
+    answers = "\n".join(settings[key] for key in keys) + "\n"
+    installed = cli("install", "--no-service", input=answers)
     assert installed.returncode == 0 and "fake-token" not in installed.stdout + installed.stderr
     if os.name == "posix":
         assert config.stat().st_mode & 0o077 == 0
     original = config.read_bytes()
-    assert cli("install").returncode == 2
-    assert cli("install", "--force", input=answers.replace("3600000000", "0")).returncode == 2
+    assert json.loads(original) == {key: settings[key] for key in keys}
+    assert cli("install", "--no-service").returncode == 2
+    assert cli("install", "--force", "--no-service", input=answers.replace("fake-token", "")).returncode == 2
     assert config.read_bytes() == original
-    assert cli("install", "--force", input=answers).returncode == 0
+    assert cli("install", "--force", "--no-service", input=answers).returncode == 0
     assert cli("test", env=dict(saved, SMI_ROUTER_URL=catalog)).returncode == 2
     assert cli("test", env=dict(saved, SMI_MODEL="missing")).returncode == 2
     assert cli("test").returncode == 0
     stats = cli("stats")
     assert stats.returncode == 0 and "Available models: 1" in stats.stdout and "  m" in stats.stdout
     assert polls == 0 and local_calls == []
-    proc = subprocess.Popen(sys.argv[1:], env=saved)
+    proc = subprocess.Popen([*sys.argv[1:], "service-worker", str(config)], env=clean)
     try:
         assert done.wait(10), "timed out waiting for agent"
         if errors:
@@ -155,20 +170,22 @@ with ExitStack() as stack:
         proc.terminate()
         proc.wait(timeout=3)
 
-    jobs = [(base, 200)]
+    jobs = [(base, 200 if reason else 502) for _, reason in ollama_cases]
     polls = 0
     results = []
     local_calls = []
     done = threading.Event()
-    ollama_router = server(True)
+    ollama_router = server(True, ollama=True)
     ollama_local = server(False, ollama=True)
     ollama_settings = dict(settings, SMI_ROUTER_URL=ollama_router, SMI_LOCAL_URL=ollama_local)
     ollama_settings.pop("SMI_MODEL")
     proc = subprocess.Popen(sys.argv[1:], env=ollama_settings, stderr=subprocess.PIPE)
     try:
         assert done.wait(10), "timed out waiting for Ollama agent"
-        assert len(results) == 1 and results[0]["body"] == completion
-        assert local_calls == [{"model":"m","messages":base["messages"],"stream":False}]
+        if errors:
+            raise errors[0]
+        assert len(results) == len(jobs)
+        assert local_calls == [{"model":"m","messages":base["messages"],"stream":False}] * len(jobs)
     finally:
         proc.terminate()
         proc.wait(timeout=3)
@@ -183,4 +200,4 @@ with ExitStack() as stack:
     missing = subprocess.run(sys.argv[1:], env=missing_settings, timeout=5, capture_output=True)
     assert missing.returncode == 2
     assert b"wanted: m" in missing.stderr and b"available: other" in missing.stderr, missing.stderr
-print("PASS: OpenAI-compatible, Ollama, missing model, and startup rate validation")
+print("PASS: model-only polling, OpenAI-compatible, Ollama, and missing model")

@@ -1,3 +1,4 @@
+mod service;
 mod setup;
 mod updater;
 
@@ -9,7 +10,6 @@ use tokio::time::sleep;
 
 const LOCAL_LIMIT: usize = 1024 * 1024;
 const POLL_LIMIT: usize = 256 * 1024;
-const MAX_RATE: u64 = 3_600_000_000;
 type Error = &'static str;
 
 struct Config {
@@ -19,7 +19,6 @@ struct Config {
     auth: HeaderValue,
     preferred_model: Option<String>,
     model: String,
-    rate: u64,
 }
 
 fn endpoint(raw: &str, local: bool) -> Result<Url, Error> {
@@ -140,10 +139,6 @@ impl Config {
         {
             return Err("invalid SMI_MODEL");
         }
-        let rate = get("SMI_RATE")
-            .and_then(|s| s.parse().ok())
-            .filter(|r| (1..=MAX_RATE).contains(r))
-            .ok_or("SMI_RATE must be an integer from 1 to 3600000000")?;
         Ok(Self {
             router,
             local,
@@ -151,7 +146,6 @@ impl Config {
             auth,
             preferred_model,
             model: String::new(),
-            rate,
         })
     }
 }
@@ -373,6 +367,39 @@ fn ollama_request(body: &Value, model: &str) -> Value {
     request
 }
 
+fn ollama_completion(body: &Value) -> Option<Value> {
+    if body["done"] != true || body.get("error").is_some() {
+        return None;
+    }
+    let reason = match body.get("done_reason") {
+        // Older Ollama versions do not distinguish a natural stop from truncation.
+        None => "length",
+        Some(value) => match value.as_str()? {
+            reason @ ("stop" | "length") => reason,
+            _ => return None,
+        },
+    };
+    let message = body["message"].as_object()?;
+    let content = message.get("content")?.as_str()?;
+    if message.get("role")?.as_str()? != "assistant"
+        || content.trim().is_empty()
+        || !message.iter().all(|(key, value)| match key.as_str() {
+            "role" | "content" => true,
+            "images" | "tool_calls" => {
+                value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+            }
+            "thinking" => value.is_null() || value == "",
+            _ => false,
+        })
+    {
+        return None;
+    }
+    Some(json!({"choices":[{
+        "message":{"role":"assistant","content":content},
+        "finish_reason":reason
+    }]}))
+}
+
 async fn forward(
     http: &Client,
     cfg: &Config,
@@ -410,16 +437,9 @@ async fn forward(
         .filter(Value::is_object);
     match obj {
         Some(o) if backend.provider == Provider::OpenAi => (status.as_u16(), o),
-        Some(o) => match o
-            .get("message")
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-        {
-            Some(content) => (
-                status.as_u16(),
-                json!({"choices":[{"message":{"role":"assistant","content":content}}]}),
-            ),
-            None => (502, error("invalid Ollama response")),
+        Some(o) => match (status.as_u16(), ollama_completion(&o)) {
+            (200, Some(completion)) => (200, completion),
+            _ => (502, error("invalid Ollama response")),
         },
         None => (502, error("invalid or oversized local response")),
     }
@@ -438,7 +458,7 @@ async fn cycle(
             .header(reqwest::header::AUTHORIZATION, cfg.auth.clone())
     };
     let poll = post("/agent/poll")
-        .json(&json!({"model":cfg.model,"rate":cfg.rate}))
+        .json(&json!({"model":cfg.model}))
         .send()
         .await
         .map_err(|_| "router poll failed")?;
@@ -465,8 +485,11 @@ async fn cycle(
     Ok(true)
 }
 
-async fn run(check: bool) -> Result<(), Error> {
-    let mut cfg = Config::load()?;
+async fn run(check: bool, config: Option<&std::path::Path>) -> Result<(), Error> {
+    let mut cfg = match config {
+        Some(path) => setup::worker_config(path)?,
+        None => Config::load()?,
+    };
     let router = client(60)?;
     let local = client(50)?;
     let probe = client(5)?;
@@ -546,13 +569,20 @@ async fn run(check: bool) -> Result<(), Error> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    const HELP: &str = "Usage: smi-agent [command]\n  (no command)       Run the worker\n  install [--force]  Prompt for a token and save configuration (--force replaces it)\n  test               Check router health, catalog and local model match without taking work\n  stats              Show local provider, model count and model IDs without polling\n  update             Install the latest release\n  --version          Show version\n  --help             Show this help";
+    const HELP: &str = "Usage: smi-agent [command]\n  (no command)       Run the worker in the foreground\n  install [--force] [--no-service]\n                     Configure, start now and enable at boot. Reuses existing config.\n                     --force replaces config; --no-service saves config only.\n  test               Check router health, catalog and local model match without taking work\n  stats              Show local provider, model count and model IDs without polling\n  update             Install the latest release\n  --version          Show version\n  --help             Show this help";
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result: Result<(), String> = match args.as_slice() {
-        [] => run(false).await.map_err(String::from),
-        [c] if c == "install" => setup::install(false).map_err(String::from),
-        [c, f] if c == "install" && f == "--force" => setup::install(true).map_err(String::from),
-        [c] if c == "test" => run(true).await.map_err(String::from),
+        [] => run(false, None).await.map_err(String::from),
+        [c, flags @ ..]
+            if c == "install" && flags.iter().all(|f| f == "--force" || f == "--no-service") =>
+        {
+            setup::install(
+                flags.iter().any(|f| f == "--force"),
+                !flags.iter().any(|f| f == "--no-service"),
+            )
+        }
+        [c, p] if c == "service-worker" => run(false, Some(p.as_ref())).await.map_err(String::from),
+        [c] if c == "test" => run(true, None).await.map_err(String::from),
         [c] if c == "stats" => stats().await.map_err(String::from),
         [c] if c == "update" => updater::update().await,
         [c] if c == "--version" || c == "-V" => {
@@ -650,6 +680,32 @@ mod tests {
         assert!(valid_model("Qwen/Qwen4-35B-A3B"));
         assert!(valid_model("qwen3:32b"));
         assert!(!valid_model("model with spaces"));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_unsupported_ollama_output() {
+        let message = json!({"role":"assistant","content":"hi"});
+        for bad in [
+            json!({"message":message}),
+            json!({"done":"true","message":message}),
+            json!({"done":true,"error":"failed","message":message}),
+            json!({"done":true,"done_reason":null,"message":message}),
+            json!({"done":true,"message":{"content":"hi"}}),
+        ] {
+            assert_eq!(ollama_completion(&bad), None);
+        }
+        for (key, value) in [
+            ("role", json!("user")),
+            ("content", json!(" ")),
+            ("content", json!([])),
+            ("images", json!(["image"])),
+            ("thinking", json!("unfinished")),
+            ("tool_calls", json!([{}])),
+        ] {
+            let mut bad = json!({"done":true,"message":message});
+            bad["message"][key] = value;
+            assert_eq!(ollama_completion(&bad), None, "{key}");
+        }
     }
 
     #[test]

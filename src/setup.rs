@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 type Settings = BTreeMap<String, String>;
@@ -48,11 +48,32 @@ fn line() -> Result<String, Error> {
     Ok(value.trim_end_matches(['\n', '\r']).to_owned())
 }
 
-pub fn install(force: bool) -> Result<(), Error> {
+pub fn worker_config(path: &Path) -> Result<Config, Error> {
+    let data = fs::read(path).map_err(|_| "cannot read service configuration")?;
+    let settings: Settings =
+        serde_json::from_slice(&data).map_err(|_| "invalid service configuration")?;
+    Config::from_settings(|k| settings.get(k).cloned())
+}
+
+pub fn install(force: bool, service: bool) -> Result<(), String> {
     let dest = path().ok_or("set SMI_CONFIG_FILE or configure a user home directory")?;
     if dest.exists() && !force {
-        return Err("configuration already exists; use install --force to replace it");
+        if !service {
+            return Err("configuration already exists; use install --force to replace it".into());
+        }
+        worker_config(&dest)?;
+        println!("Reusing {}.", dest.display());
+    } else {
+        configure(&dest, force)?;
+        println!("Saved {}.", dest.display());
     }
+    if service {
+        super::service::install(&dest).map_err(|e|format!("service setup failed: {e}. Configuration retained; rerun `smi-agent install` to retry."))?;
+    }
+    Ok(())
+}
+
+fn configure(dest: &Path, force: bool) -> Result<(), Error> {
     let mut settings = Settings::new();
     eprintln!("Paste the instance token from Seller instances (input hidden):");
     let token = if io::stdin().is_terminal() {
@@ -71,11 +92,6 @@ pub fn install(force: bool) -> Result<(), Error> {
             "SMI_WANTED_MODELS_URL",
             "Wanted-model catalog URL",
             "https://sellmyinference.com/api/models/wanted",
-        ),
-        (
-            "SMI_RATE",
-            "Hourly rate in micro-USDC (1000000 = 1 USDC/hour)",
-            "1000000",
         ),
         (
             "SMI_LOCAL_URL",
@@ -122,14 +138,10 @@ pub fn install(force: bool) -> Result<(), Error> {
         .and_then(|()| staged.as_file().sync_all())
         .map_err(|_| "cannot flush configuration")?;
     if force {
-        staged.persist(&dest)
+        staged.persist(dest)
     } else {
-        staged.persist_noclobber(&dest)
+        staged.persist_noclobber(dest)
     }
     .map_err(|_| "cannot save configuration")?;
-    println!(
-        "Saved {}. Run `smi-agent test`, then `smi-agent` to start.",
-        dest.display()
-    );
     Ok(())
 }
