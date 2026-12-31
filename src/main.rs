@@ -1,3 +1,5 @@
+mod updater;
+
 use reqwest::{Client, Response, Url, header::HeaderValue, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -263,9 +265,31 @@ async fn run() -> Result<(), Error> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(msg) = run().await {
-        eprintln!("smi-agent: {msg}");
-        std::process::exit(2);
+    let mut args = env::args_os();
+    args.next();
+    match args.next() {
+        None => {
+            if let Err(msg) = run().await {
+                eprintln!("smi-agent: {msg}");
+                std::process::exit(2);
+            }
+        }
+        Some(command) if command == "update" && args.next().is_none() => {
+            if let Err(msg) = updater::update().await {
+                eprintln!("smi-agent update: {msg}");
+                std::process::exit(2);
+            }
+        }
+        Some(command) if command == "--version" || command == "-V" => {
+            println!("smi-agent {}", env!("CARGO_PKG_VERSION"));
+        }
+        Some(command) if command == "--help" || command == "-h" => {
+            println!("Usage: smi-agent [update|--version|--help]");
+        }
+        Some(_) => {
+            eprintln!("Usage: smi-agent [update|--version|--help]");
+            std::process::exit(2);
+        }
     }
 }
 

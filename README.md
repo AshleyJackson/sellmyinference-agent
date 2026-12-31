@@ -176,6 +176,21 @@ python3 tests/smoke.py target/debug/smi-agent
 The smoke test uses Python's standard library, two temporary loopback ports,
 a fake token and the built CLI. No external router or model is required.
 
+## Updates
+
+Each successful CI run on `master` publishes a rolling GitHub Release marked
+**Latest**, with Linux x86_64, macOS x86_64/arm64, and Windows x86_64 binaries
+plus a `SHA256SUMS` manifest. Run `smi-agent update` to download the matching
+binary, verify its checksum and replace the installed executable. Stop the
+agent service first, then restart it after the update; the updater does not
+restart services.
+
+For systemd, run `sudo systemctl stop smi-agent`, then
+`sudo /usr/local/bin/smi-agent update`, then
+`sudo systemctl start smi-agent`. For launchd or WinSW, stop the service,
+run `smi-agent update` from the account that can replace the installed
+binary, then start the service again.
+
 ## Protocol and license
 
 See the [agent protocol](PROTOCOL.md) for examples and compatibility expectations. The agent is distributed under [Apache License 2.0](LICENSE).
