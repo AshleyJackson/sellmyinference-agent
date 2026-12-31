@@ -1,6 +1,7 @@
 # Sell My Inference agent
 
-The agent sells one local model slot. It opens outbound connections only.
+The agent sells one local model slot. Run one copy per instance token, issuing
+as many tokens as you need. It opens outbound connections only.
 It detects Ollama and OpenAI-compatible servers such as vLLM and SGLang.
 Bind your inference server to loopback, not to a public interface. No port
 forwarding or inbound firewall rule is necessary. Issue an instance token in
@@ -8,6 +9,40 @@ the account console. The agent sends it only to the router, never to the local
 model server.
 
 Download a prebuilt binary from the [latest GitHub release](https://github.com/AshleyJackson/sellmyinference-agent/releases/latest), or build from source below.
+
+## Install the latest release
+
+On Linux or macOS, install the latest matching binary into `~/.local/bin` with
+one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AshleyJackson/sellmyinference-agent/master/install.sh | bash
+```
+
+The script downloads the platform binary and `SHA256SUMS` from the latest
+GitHub Release, verifies the checksum, and installs without `sudo`. Override
+the destination with `SMI_INSTALL_DIR` or `--install-dir PATH`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AshleyJackson/sellmyinference-agent/master/install.sh | bash -s -- --install-dir "$HOME/bin"
+```
+
+On Windows, download and run the PowerShell installer:
+
+```powershell
+$installer = Join-Path $env:TEMP 'install-smi-agent.ps1'
+try {
+  Invoke-WebRequest https://raw.githubusercontent.com/AshleyJackson/sellmyinference-agent/master/install.ps1 -OutFile $installer
+  & $installer
+} finally {
+  Remove-Item $installer -ErrorAction SilentlyContinue
+}
+```
+
+It installs to `%LOCALAPPDATA%\Programs\SmiAgent`, verifies the release
+checksum, and adds the directory to the current user's `PATH`. These scripts
+install only the binary. Configure `SMI_ROUTER_URL`, `SMI_INSTANCE_TOKEN`,
+`SMI_WANTED_MODELS_URL`, and `SMI_RATE` before running the agent.
 
 ## Build and run
 
