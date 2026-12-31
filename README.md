@@ -1,9 +1,13 @@
 # Sell My Inference agent
 
 The agent sells one local model slot. It opens outbound connections only.
-Run one copy per instance token and bind your OpenAI-compatible model server
-to loopback, not to a public interface. No port forwarding or inbound firewall
-rule is necessary. Issue an instance token in the account console. The agent sends it only to the router, never to the local model server.
+It detects Ollama and OpenAI-compatible servers such as vLLM and SGLang.
+Bind your inference server to loopback, not to a public interface. No port
+forwarding or inbound firewall rule is necessary. Issue an instance token in
+the account console. The agent sends it only to the router, never to the local
+model server.
+
+Download a prebuilt binary from the [latest GitHub release](https://github.com/AshleyJackson/sellmyinference-agent/releases/latest), or build from source below.
 
 ## Build and run
 
@@ -23,12 +27,14 @@ process's environment; the agent does **not** automatically read `.env` files.
 | --- | --- | --- |
 | `SMI_ROUTER_URL` | `https://router.example.com` | Router origin, no credentials, path prefix, query or fragment. HTTP is allowed only on a literal loopback IP for development. |
 | `SMI_INSTANCE_TOKEN` | *(secret)* | Per-installation bearer token from **Seller instances** in the account console. Do not use a buyer key or `CONTROL_SECRET`. |
-| `SMI_MODEL` | `local-chat` | Exact model identifier accepted by your inference server. |
+| `SMI_WANTED_MODELS_URL` | `https://your-site.example/api/models/wanted` | Public wanted-model catalog URL. It must use HTTPS, except for literal loopback during development. |
+| `SMI_MODEL` | *(optional)* | Exact wanted model to prefer. If omitted, the agent selects the first wanted model available locally. |
 | `SMI_RATE` | `1000000` | Required integer micro-USDC per hour, inclusive range 1–3600000000. The example is 1 USDC/hour. |
-| `SMI_LOCAL_URL` | `http://127.0.0.1:8080` | Default shown. Accepts an HTTP(S) origin, `/v1` or `/v1/chat/completions` on literal IPv4/IPv6 loopback. `localhost` is intentionally rejected. |
+| `SMI_LOCAL_URL` | *(optional)* | When omitted, probes loopback ports 11434, 8000, 30000, 8080, 1234 and 5000. An explicit value accepts an HTTP(S) origin, `/v1` or `/v1/chat/completions` on literal IPv4/IPv6 loopback. `localhost` is intentionally rejected. |
 
-For example, with Bash, set `SMI_MODEL`, `SMI_RATE` and `SMI_ROUTER_URL` with
-`export NAME=value`. Read the token without recording it in command history:
+For example, with Bash, set `SMI_WANTED_MODELS_URL`, `SMI_RATE` and
+`SMI_ROUTER_URL` with `export NAME=value`. Read the token without recording it
+in command history:
 
 ```bash
 read -rsp 'Instance token: ' SMI_INSTANCE_TOKEN; echo
@@ -41,10 +47,17 @@ export SMI_INSTANCE_TOKEN
 1. Authenticated `POST /agent/poll` advertises `{model,rate}`. HTTP 204 means
    idle. HTTP 200 contains `{id,body}`. The next poll starts only after the job
    and its result submission finish. Router requests time out after 60 seconds.
-2. For the configured model only, the agent posts a nonstreaming JSON request
-   to the fixed local `/v1/chat/completions` route (50-second timeout). Neither
+2. At startup, the agent reads the public wanted-model catalog, detects a
+   local server and chooses an exact model ID that appears in both lists. If no
+   wanted model is loaded, it prints the wanted and available IDs and exits.
+   Load one of the wanted models and restart the agent. `SMI_MODEL`, when set,
+   must be both wanted and available.
+3. Ollama is detected through `/api/tags` and receives native nonstreaming
+   requests at `/api/chat`. vLLM, SGLang and other OpenAI-compatible servers
+   are detected through `/v1/models` and receive requests at
+   `/v1/chat/completions`. The local request timeout is 50 seconds. Neither
    client follows redirects or uses proxies. The token is never sent locally.
-3. Authenticated `POST /agent/result` sends `{id,status,body}`. Invalid jobs
+4. Authenticated `POST /agent/result` sends `{id,status,body}`. Invalid jobs
    with a usable ID get a 400 result; local failures get a bounded error object.
    Transport and router errors back off from 1 to 30 seconds. The agent does
    not rerun inference or resubmit an unacknowledged result. No jobs are
@@ -111,7 +124,7 @@ such as `&` as `&amp;` when necessary.
   <key>ProgramArguments</key><array><string>/usr/local/bin/smi-agent</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>SMI_ROUTER_URL</key><string>https://router.example.com</string>
-    <key>SMI_MODEL</key><string>local-chat</string>
+    <key>SMI_WANTED_MODELS_URL</key><string>https://your-site.example/api/models/wanted</string>
     <key>SMI_RATE</key><string>1000000</string>
     <key>SMI_INSTANCE_TOKEN</key><string>REPLACE_ME</string>
   </dict>
@@ -147,7 +160,7 @@ logs. Replace all examples and XML-escape attribute values as needed:
   <description>Outbound inference worker</description>
   <executable>%BASE%\smi-agent.exe</executable>
   <env name="SMI_ROUTER_URL" value="https://router.example.com"/>
-  <env name="SMI_MODEL" value="local-chat"/>
+  <env name="SMI_WANTED_MODELS_URL" value="https://your-site.example/api/models/wanted"/>
   <env name="SMI_RATE" value="1000000"/>
   <env name="SMI_INSTANCE_TOKEN" value="REPLACE_ME"/>
   <startmode>Automatic</startmode>

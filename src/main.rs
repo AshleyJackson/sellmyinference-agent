@@ -13,8 +13,10 @@ type Error = &'static str;
 
 struct Config {
     router: Url,
-    local: Url,
+    local: Option<Url>,
+    wanted: Url,
     auth: HeaderValue,
+    preferred_model: Option<String>,
     model: String,
     rate: u64,
 }
@@ -64,15 +66,54 @@ fn endpoint(raw: &str, local: bool) -> Result<Url, Error> {
     Ok(url)
 }
 
+fn local_origin(raw: &str) -> Result<Url, Error> {
+    let mut url = endpoint(raw, true)?;
+    url.set_path("/");
+    Ok(url)
+}
+
+fn catalog_endpoint(raw: &str) -> Result<Url, Error> {
+    let url = Url::parse(raw).map_err(|_| "invalid wanted-model catalog URL")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/api/models/wanted"
+        || !url.has_host()
+        || !matches!(url.scheme(), "http" | "https")
+    {
+        return Err("invalid wanted-model catalog URL");
+    }
+    let loopback = url
+        .host_str()
+        .and_then(|host| host.parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    if url.scheme() != "https" && !loopback {
+        return Err("invalid wanted-model catalog URL");
+    }
+    Ok(url)
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:/-".contains(&c))
+}
+
 impl Config {
     fn load() -> Result<Self, Error> {
         let router = endpoint(
             &env::var("SMI_ROUTER_URL").map_err(|_| "set SMI_ROUTER_URL")?,
             false,
         )?;
-        let local = endpoint(
-            &env::var("SMI_LOCAL_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
-            true,
+        let local = env::var("SMI_LOCAL_URL")
+            .ok()
+            .map(|raw| local_origin(&raw))
+            .transpose()?;
+        let wanted = catalog_endpoint(
+            &env::var("SMI_WANTED_MODELS_URL").map_err(|_| "set SMI_WANTED_MODELS_URL")?,
         )?;
         let token = env::var("SMI_INSTANCE_TOKEN").map_err(|_| "set SMI_INSTANCE_TOKEN")?;
         if token.is_empty() || token.len() > 4096 || !token.bytes().all(|c| c.is_ascii_graphic()) {
@@ -81,8 +122,11 @@ impl Config {
         let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| "invalid SMI_INSTANCE_TOKEN")?;
         auth.set_sensitive(true);
-        let model = env::var("SMI_MODEL").map_err(|_| "set SMI_MODEL")?;
-        if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        let preferred_model = env::var("SMI_MODEL").ok();
+        if preferred_model
+            .as_deref()
+            .is_some_and(|model| !valid_model(model))
+        {
             return Err("invalid SMI_MODEL");
         }
         let rate = env::var("SMI_RATE")
@@ -93,8 +137,10 @@ impl Config {
         Ok(Self {
             router,
             local,
+            wanted,
             auth,
-            model,
+            preferred_model,
+            model: String::new(),
             rate,
         })
     }
@@ -116,6 +162,18 @@ struct Job {
     body: Value,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    OpenAi,
+    Ollama,
+}
+
+struct LocalBackend {
+    chat: Url,
+    provider: Provider,
+    models: Vec<String>,
+}
+
 async fn bounded(mut resp: Response, max: usize) -> Result<Vec<u8>, Error> {
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err("response too large");
@@ -128,6 +186,112 @@ async fn bounded(mut resp: Response, max: usize) -> Result<Vec<u8>, Error> {
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn get_json(http: &Client, url: Url, max: usize) -> Result<(u16, Value), Error> {
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "local model unavailable")?;
+    let status = response.status().as_u16();
+    let body = bounded(response, max).await?;
+    let value = serde_json::from_slice(&body).map_err(|_| "invalid local model response")?;
+    Ok((status, value))
+}
+
+fn model_ids(body: &Value, provider: Provider) -> Vec<String> {
+    let items = match provider {
+        Provider::OpenAi => body.get("data").and_then(Value::as_array),
+        Provider::Ollama => body.get("models").and_then(Value::as_array),
+    };
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match provider {
+            Provider::OpenAi => item.get("id").and_then(Value::as_str),
+            Provider::Ollama => item
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("model").and_then(Value::as_str)),
+        })
+        .filter(|model| valid_model(model))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn detect_local(http: &Client, explicit: Option<&Url>) -> Result<LocalBackend, Error> {
+    let bases = if let Some(base) = explicit {
+        vec![base.clone()]
+    } else {
+        [11434, 8000, 30000, 8080, 1234, 5000]
+            .into_iter()
+            .map(|port| {
+                Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid loopback URL")
+            })
+            .collect()
+    };
+    for base in bases {
+        let ollama_url = base.join("api/tags").expect("constant path");
+        if let Ok((200, body)) = get_json(http, ollama_url, 256 * 1024).await {
+            let models = model_ids(&body, Provider::Ollama);
+            if !models.is_empty() || body.get("models").is_some() {
+                return Ok(LocalBackend {
+                    chat: base.join("api/chat").expect("constant path"),
+                    provider: Provider::Ollama,
+                    models,
+                });
+            }
+        }
+        let models_url = base.join("v1/models").expect("constant path");
+        if let Ok((200, body)) = get_json(http, models_url, 256 * 1024).await {
+            let models = model_ids(&body, Provider::OpenAi);
+            if !models.is_empty() || body.get("data").is_some() {
+                return Ok(LocalBackend {
+                    chat: base.join("v1/chat/completions").expect("constant path"),
+                    provider: Provider::OpenAi,
+                    models,
+                });
+            }
+        }
+    }
+    Err("no supported local inference server found")
+}
+
+async fn wanted_models(http: &Client, url: Url) -> Result<Vec<String>, Error> {
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "wanted-model catalog is unavailable")?;
+    if !response.status().is_success() {
+        return Err("wanted-model catalog returned an error");
+    }
+    let bytes = bounded(response, 64 * 1024).await?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid wanted-model catalog")?;
+    let models = body
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or("invalid wanted-model catalog")?;
+    if models.len() > 100 {
+        return Err("wanted-model catalog has too many entries");
+    }
+    let mut result = Vec::new();
+    for value in models {
+        let model = value.as_str().ok_or("invalid wanted-model catalog")?;
+        if !valid_model(model) {
+            return Err("invalid wanted-model catalog");
+        }
+        if !result.iter().any(|existing| existing == model) {
+            result.push(model.to_owned());
+        }
+    }
+    if result.is_empty() {
+        return Err("wanted-model catalog is empty");
+    }
+    Ok(result)
 }
 
 fn allowed(body: &Value, model: &str) -> bool {
@@ -175,11 +339,45 @@ fn error(msg: &str) -> Value {
     json!({"error":{"message":msg}})
 }
 
-async fn forward(http: &Client, cfg: &Config, body: &Value) -> (u16, Value) {
+fn ollama_request(body: &Value, model: &str) -> Value {
+    let mut request = json!({
+        "model": model,
+        "messages": body["messages"],
+        "stream": false
+    });
+    let mut options = serde_json::Map::new();
+    for (source, target) in [
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("max_tokens", "num_predict"),
+        ("max_completion_tokens", "num_predict"),
+        ("stop", "stop"),
+    ] {
+        if let Some(value) = body.get(source) {
+            options.insert(target.to_owned(), value.clone());
+        }
+    }
+    if !options.is_empty() {
+        request["options"] = Value::Object(options);
+    }
+    request
+}
+
+async fn forward(
+    http: &Client,
+    cfg: &Config,
+    backend: &LocalBackend,
+    body: &Value,
+) -> (u16, Value) {
     if !allowed(body, &cfg.model) {
         return (400, error("unsupported chat request"));
     }
-    let response = match http.post(cfg.local.clone()).json(body).send().await {
+    let request = if backend.provider == Provider::Ollama {
+        ollama_request(body, &cfg.model)
+    } else {
+        body.clone()
+    };
+    let response = match http.post(backend.chat.clone()).json(&request).send().await {
         Ok(r) => r,
         Err(e) if e.is_timeout() => return (504, error("local model timed out")),
         Err(_) => return (502, error("local model unavailable")),
@@ -201,12 +399,28 @@ async fn forward(http: &Client, cfg: &Config, body: &Value) -> (u16, Value) {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object);
     match obj {
-        Some(o) => (status.as_u16(), o),
+        Some(o) if backend.provider == Provider::OpenAi => (status.as_u16(), o),
+        Some(o) => match o
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+        {
+            Some(content) => (
+                status.as_u16(),
+                json!({"choices":[{"message":{"role":"assistant","content":content}}]}),
+            ),
+            None => (502, error("invalid Ollama response")),
+        },
         None => (502, error("invalid or oversized local response")),
     }
 }
 
-async fn cycle(router: &Client, local: &Client, cfg: &Config) -> Result<bool, Error> {
+async fn cycle(
+    router: &Client,
+    local: &Client,
+    cfg: &Config,
+    backend: &LocalBackend,
+) -> Result<bool, Error> {
     let path = |p| cfg.router.join(p).expect("constant absolute path");
     let post = |p| {
         router
@@ -228,7 +442,7 @@ async fn cycle(router: &Client, local: &Client, cfg: &Config) -> Result<bool, Er
     if job.id.is_empty() || job.id.len() > 256 || job.id.chars().any(char::is_control) {
         return Err("invalid job id");
     }
-    let (status, body) = forward(local, cfg, &job.body).await;
+    let (status, body) = forward(local, cfg, backend, &job.body).await;
     let result = json!({"id":job.id, "status":status, "body":body});
     let ack = post("/agent/result")
         .json(&result)
@@ -242,12 +456,53 @@ async fn cycle(router: &Client, local: &Client, cfg: &Config) -> Result<bool, Er
 }
 
 async fn run() -> Result<(), Error> {
-    let cfg = Config::load()?;
+    let mut cfg = Config::load()?;
     let router = client(60)?;
     let local = client(50)?;
+    let wanted = wanted_models(&router, cfg.wanted.clone()).await?;
+    let backend = detect_local(&local, cfg.local.as_ref()).await?;
+    if let Some(preferred) = cfg.preferred_model.as_deref()
+        && !wanted.iter().any(|model| model == preferred)
+    {
+        return Err("SMI_MODEL is not in the wanted-model catalog");
+    }
+    cfg.model = if let Some(preferred) = &cfg.preferred_model {
+        if backend.models.contains(preferred) {
+            preferred.clone()
+        } else {
+            String::new()
+        }
+    } else {
+        wanted
+            .iter()
+            .find(|model| backend.models.contains(model))
+            .cloned()
+            .unwrap_or_default()
+    };
+    if cfg.model.is_empty() {
+        eprintln!(
+            "smi-agent: wanted models not loaded locally; wanted: {}; available: {}; load one of the wanted models and restart the agent.",
+            wanted.join(", "),
+            if backend.models.is_empty() {
+                "(none)".into()
+            } else {
+                backend.models.join(", ")
+            }
+        );
+        return Err("no wanted model is loaded locally");
+    }
+    eprintln!(
+        "smi-agent: detected {} and selected model {}",
+        if backend.provider == Provider::Ollama {
+            "Ollama"
+        } else {
+            "OpenAI-compatible server"
+        },
+        cfg.model
+    );
     let mut delay = 1;
     loop {
-        match cycle(&router, &local, &cfg).await {
+        match cycle(&router, &local, &cfg, &backend).await {
             Ok(worked) => {
                 delay = 1;
                 if !worked {
@@ -331,6 +586,43 @@ mod tests {
         ] {
             assert!(endpoint(bad, false).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn restrict_catalog_and_accept_model_ids() {
+        assert!(catalog_endpoint("https://sellmyinference.example/api/models/wanted").is_ok());
+        assert!(catalog_endpoint("http://127.0.0.1:3000/api/models/wanted").is_ok());
+        for bad in [
+            "http://catalog.example/api/models/wanted",
+            "https://catalog.example/api/models/wanted?x=1",
+            "https://user:pass@catalog.example/api/models/wanted",
+            "https://catalog.example/other",
+        ] {
+            assert!(catalog_endpoint(bad).is_err(), "{bad}");
+        }
+        assert!(valid_model("Qwen/Qwen4-35B-A3B"));
+        assert!(valid_model("qwen3:32b"));
+        assert!(!valid_model("model with spaces"));
+    }
+
+    #[test]
+    fn converts_chat_options_for_ollama() {
+        let body = json!({
+            "model":"m",
+            "messages":[{"role":"user","content":"hi"}],
+            "max_tokens":32,
+            "temperature":0.5,
+            "stop":["END"]
+        });
+        assert_eq!(
+            ollama_request(&body, "m"),
+            json!({
+                "model":"m",
+                "messages":[{"role":"user","content":"hi"}],
+                "stream":false,
+                "options":{"num_predict":32,"temperature":0.5,"stop":["END"]}
+            })
+        );
     }
 
     #[test]

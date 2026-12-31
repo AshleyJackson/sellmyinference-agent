@@ -37,6 +37,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        if self.server.is_router:
+            if self.path != "/api/models/wanted":
+                return self.reply(404, b"{}")
+            return self.reply(200, b'{"models":["m"]}', Content_Type="application/json")
+        if self.server.ollama:
+            if self.path != "/api/tags":
+                return self.reply(404, b"{}")
+            models = self.server.models
+            return self.reply(200, json.dumps({"models":[{"name": model} for model in models]}).encode(),
+                              Content_Type="application/json")
+        if self.path != "/v1/models":
+            return self.reply(404, b"{}")
+        return self.reply(200, json.dumps({"data":[{"id": model} for model in self.server.models]}).encode(),
+                          Content_Type="application/json")
+
     def do_POST(self):
         global polls
         try:
@@ -58,6 +74,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(204)
                 if len(results) == len(jobs):
                     done.set()
+            elif self.server.ollama:
+                assert self.path == "/api/chat"
+                assert self.headers.get("Authorization") is None
+                assert obj == {"model":"m","messages":base["messages"],"stream":False}
+                local_calls.append(obj)
+                self.reply(200, b'{"message":{"content":"hi"},"done":true}')
             else:
                 assert self.path == "/v1/chat/completions"
                 assert self.headers.get("Authorization") is None
@@ -75,14 +97,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 with ExitStack() as stack:
-    def server(router):
+    def server(router, *, ollama=False, models=None):
         s = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         s.is_router = router
+        s.ollama = ollama
+        s.models = models or ["m"]
         threading.Thread(target=s.serve_forever, daemon=True).start()
         stack.callback(s.shutdown)
         return f"http://127.0.0.1:{s.server_port}"
 
+    catalog = server(True)
     settings = dict(os.environ, SMI_ROUTER_URL=server(True), SMI_LOCAL_URL=server(False),
+                    SMI_WANTED_MODELS_URL=catalog + "/api/models/wanted",
                     SMI_INSTANCE_TOKEN="fake-token", SMI_RATE="3600000000", SMI_MODEL="m",
                     HTTP_PROXY="http://127.0.0.1:1", ALL_PROXY="http://127.0.0.1:1", NO_PROXY="")
     for rate in ["0", "-1", "1.1", "3600000001"]:
@@ -98,4 +124,33 @@ with ExitStack() as stack:
     finally:
         proc.terminate()
         proc.wait(timeout=3)
-print("PASS: idle, 7 jobs, 5 local calls, 4 invalid startup rates")
+
+    jobs = [(base, 200)]
+    polls = 0
+    results = []
+    local_calls = []
+    done = threading.Event()
+    ollama_router = server(True)
+    ollama_local = server(False, ollama=True)
+    ollama_settings = dict(settings, SMI_ROUTER_URL=ollama_router, SMI_LOCAL_URL=ollama_local)
+    ollama_settings.pop("SMI_MODEL")
+    proc = subprocess.Popen(sys.argv[1:], env=ollama_settings, stderr=subprocess.PIPE)
+    try:
+        assert done.wait(10), "timed out waiting for Ollama agent"
+        assert len(results) == 1 and results[0]["body"] == completion
+        assert local_calls == [{"model":"m","messages":base["messages"],"stream":False}]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+
+    polls = 0
+    results = []
+    local_calls = []
+    done = threading.Event()
+    missing_local = server(False, models=["other"])
+    missing_settings = dict(settings, SMI_LOCAL_URL=missing_local)
+    missing_settings.pop("SMI_MODEL")
+    missing = subprocess.run(sys.argv[1:], env=missing_settings, timeout=5, capture_output=True)
+    assert missing.returncode == 2
+    assert b"wanted: m" in missing.stderr and b"available: other" in missing.stderr, missing.stderr
+print("PASS: OpenAI-compatible, Ollama, missing model, and startup rate validation")
