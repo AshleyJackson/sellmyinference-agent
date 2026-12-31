@@ -111,6 +111,7 @@ mv -f "$staged" "$install_dir/smi-agent" || die "cannot install smi-agent to $in
 staged=""
 
 printf 'Installed smi-agent to %s/smi-agent\n' "$install_dir"
+printf 'Run smi-agent install to configure your instance token.\n'
 case ":${PATH:-}:" in
   *":$install_dir:"*) ;;
   *) printf 'Add %s to PATH to run smi-agent from any directory.\n' "$install_dir" ;;

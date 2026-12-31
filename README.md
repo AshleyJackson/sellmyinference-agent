@@ -41,8 +41,29 @@ try {
 
 It installs to `%LOCALAPPDATA%\Programs\SmiAgent`, verifies the release
 checksum, and adds the directory to the current user's `PATH`. These scripts
-install only the binary. Configure `SMI_ROUTER_URL`, `SMI_INSTANCE_TOKEN`,
-`SMI_WANTED_MODELS_URL`, and `SMI_RATE` before running the agent.
+install only the binary. To configure and start it:
+
+```sh
+smi-agent install
+smi-agent test
+smi-agent
+```
+
+Paste a **seller instance token** at the hidden prompt. Press Enter for the
+public router, catalog, 1 USDC/hour rate, and automatic local model discovery,
+or enter your own values. Setup does not start a background service.
+`test` checks router health and model readiness without accepting a job; it
+does not authenticate the token. `smi-agent stats` shows the detected local
+backend and its available model IDs without contacting the marketplace.
+
+Your token is stored as plaintext in a per-user config file. On Unix the file
+is owner-only under `$XDG_CONFIG_HOME/smi-agent/config.json` (default
+`~/.config/smi-agent/config.json`); on Windows it inherits the permissions of
+`%LOCALAPPDATA%\smi-agent`. Keep this directory private. Use `install --force`
+to replace an existing configuration. For multiple instances, set
+`SMI_CONFIG_FILE` to a distinct private path during setup and when running each
+agent. The environment variables below override saved values; changing the
+router via environment requires supplying its matching token too.
 
 ## Build and run
 

@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 import threading
+import tempfile
+from pathlib import Path
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -38,7 +40,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        assert self.headers.get("Authorization") is None
         if self.server.is_router:
+            if self.path == "/healthz":
+                return self.reply(200, b"ok")
             if self.path != "/api/models/wanted":
                 return self.reply(404, b"{}")
             return self.reply(200, b'{"models":["m"]}', Content_Type="application/json")
@@ -107,14 +112,39 @@ with ExitStack() as stack:
         return f"http://127.0.0.1:{s.server_port}"
 
     catalog = server(True)
-    settings = dict(os.environ, SMI_ROUTER_URL=server(True), SMI_LOCAL_URL=server(False),
+    config = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "instance.json"
+    clean = {k:v for k,v in os.environ.items() if not k.startswith("SMI_")}
+    saved = dict(clean, SMI_CONFIG_FILE=str(config))
+    settings = dict(saved, SMI_ROUTER_URL=server(True), SMI_LOCAL_URL=server(False),
                     SMI_WANTED_MODELS_URL=catalog + "/api/models/wanted",
                     SMI_INSTANCE_TOKEN="fake-token", SMI_RATE="3600000000", SMI_MODEL="m",
                     HTTP_PROXY="http://127.0.0.1:1", ALL_PROXY="http://127.0.0.1:1", NO_PROXY="")
     for rate in ["0", "-1", "1.1", "3600000001"]:
         bad = subprocess.run(sys.argv[1:], env={**settings, "SMI_RATE": rate}, timeout=3, capture_output=True)
         assert bad.returncode == 2 and b"SMI_RATE" in bad.stderr, bad
-    proc = subprocess.Popen(sys.argv[1:], env=settings)
+    def cli(*args, input=None, env=saved):
+        return subprocess.run([*sys.argv[1:], *args], input=input, env=env, text=True,
+                              capture_output=True, timeout=5)
+
+    assert "smi-agent install" in cli().stderr
+    answers = "\n".join([settings[key] for key in ("SMI_INSTANCE_TOKEN", "SMI_ROUTER_URL",
+                        "SMI_WANTED_MODELS_URL", "SMI_RATE", "SMI_LOCAL_URL", "SMI_MODEL")]) + "\n"
+    installed = cli("install", input=answers)
+    assert installed.returncode == 0 and "fake-token" not in installed.stdout + installed.stderr
+    if os.name == "posix":
+        assert config.stat().st_mode & 0o077 == 0
+    original = config.read_bytes()
+    assert cli("install").returncode == 2
+    assert cli("install", "--force", input=answers.replace("3600000000", "0")).returncode == 2
+    assert config.read_bytes() == original
+    assert cli("install", "--force", input=answers).returncode == 0
+    assert cli("test", env=dict(saved, SMI_ROUTER_URL=catalog)).returncode == 2
+    assert cli("test", env=dict(saved, SMI_MODEL="missing")).returncode == 2
+    assert cli("test").returncode == 0
+    stats = cli("stats")
+    assert stats.returncode == 0 and "Available models: 1" in stats.stdout and "  m" in stats.stdout
+    assert polls == 0 and local_calls == []
+    proc = subprocess.Popen(sys.argv[1:], env=saved)
     try:
         assert done.wait(10), "timed out waiting for agent"
         if errors:

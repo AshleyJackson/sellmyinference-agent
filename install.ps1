@@ -55,6 +55,7 @@ try {
         $env:Path = "$env:Path;$InstallDir"
     }
     Write-Host "Installed smi-agent to $destination"
+    Write-Host 'Run smi-agent install to configure your instance token.'
     Write-Host 'Open a new terminal if smi-agent is not yet on PATH.'
 }
 finally {

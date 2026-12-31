@@ -1,3 +1,4 @@
+mod setup;
 mod updater;
 
 use reqwest::{Client, Response, Url, header::HeaderValue, redirect::Policy};
@@ -104,33 +105,42 @@ fn valid_model(model: &str) -> bool {
 
 impl Config {
     fn load() -> Result<Self, Error> {
+        let saved = setup::read()?;
+        let get = |key: &str| env::var(key).ok().or_else(|| saved.get(key).cloned());
+        if saved.contains_key("SMI_INSTANCE_TOKEN")
+            && env::var_os("SMI_INSTANCE_TOKEN").is_none()
+            && get("SMI_ROUTER_URL").as_ref() != saved.get("SMI_ROUTER_URL")
+        {
+            return Err("set SMI_INSTANCE_TOKEN when overriding the saved router");
+        }
+        Self::from_settings(get)
+    }
+
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Result<Self, Error> {
         let router = endpoint(
-            &env::var("SMI_ROUTER_URL").map_err(|_| "set SMI_ROUTER_URL")?,
+            &get("SMI_ROUTER_URL").ok_or("run `smi-agent install` or set SMI_ROUTER_URL")?,
             false,
         )?;
-        let local = env::var("SMI_LOCAL_URL")
-            .ok()
+        let local = get("SMI_LOCAL_URL")
             .map(|raw| local_origin(&raw))
             .transpose()?;
-        let wanted = catalog_endpoint(
-            &env::var("SMI_WANTED_MODELS_URL").map_err(|_| "set SMI_WANTED_MODELS_URL")?,
-        )?;
-        let token = env::var("SMI_INSTANCE_TOKEN").map_err(|_| "set SMI_INSTANCE_TOKEN")?;
+        let wanted =
+            catalog_endpoint(&get("SMI_WANTED_MODELS_URL").ok_or("set SMI_WANTED_MODELS_URL")?)?;
+        let token = get("SMI_INSTANCE_TOKEN").ok_or("set SMI_INSTANCE_TOKEN")?;
         if token.is_empty() || token.len() > 4096 || !token.bytes().all(|c| c.is_ascii_graphic()) {
             return Err("invalid SMI_INSTANCE_TOKEN");
         }
         let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| "invalid SMI_INSTANCE_TOKEN")?;
         auth.set_sensitive(true);
-        let preferred_model = env::var("SMI_MODEL").ok();
+        let preferred_model = get("SMI_MODEL");
         if preferred_model
             .as_deref()
             .is_some_and(|model| !valid_model(model))
         {
             return Err("invalid SMI_MODEL");
         }
-        let rate = env::var("SMI_RATE")
-            .ok()
+        let rate = get("SMI_RATE")
             .and_then(|s| s.parse().ok())
             .filter(|r| (1..=MAX_RATE).contains(r))
             .ok_or("SMI_RATE must be an integer from 1 to 3600000000")?;
@@ -455,12 +465,24 @@ async fn cycle(
     Ok(true)
 }
 
-async fn run() -> Result<(), Error> {
+async fn run(check: bool) -> Result<(), Error> {
     let mut cfg = Config::load()?;
     let router = client(60)?;
     let local = client(50)?;
-    let wanted = wanted_models(&router, cfg.wanted.clone()).await?;
-    let backend = detect_local(&local, cfg.local.as_ref()).await?;
+    let probe = client(5)?;
+    if check {
+        let response = probe
+            .get(cfg.router.join("/healthz").expect("constant path"))
+            .send()
+            .await
+            .map_err(|_| "router health check failed")?;
+        if !response.status().is_success() {
+            return Err("router health check failed");
+        }
+        println!("Router health check passed.");
+    }
+    let wanted = wanted_models(if check { &probe } else { &router }, cfg.wanted.clone()).await?;
+    let backend = detect_local(if check { &probe } else { &local }, cfg.local.as_ref()).await?;
     if let Some(preferred) = cfg.preferred_model.as_deref()
         && !wanted.iter().any(|model| model == preferred)
     {
@@ -500,6 +522,10 @@ async fn run() -> Result<(), Error> {
         },
         cfg.model
     );
+    if check {
+        println!("Ready for polling. Token authentication is checked only when the worker polls.");
+        return Ok(());
+    }
     let mut delay = 1;
     loop {
         match cycle(&router, &local, &cfg, &backend).await {
@@ -520,32 +546,53 @@ async fn run() -> Result<(), Error> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let mut args = env::args_os();
-    args.next();
-    match args.next() {
-        None => {
-            if let Err(msg) = run().await {
-                eprintln!("smi-agent: {msg}");
-                std::process::exit(2);
-            }
-        }
-        Some(command) if command == "update" && args.next().is_none() => {
-            if let Err(msg) = updater::update().await {
-                eprintln!("smi-agent update: {msg}");
-                std::process::exit(2);
-            }
-        }
-        Some(command) if command == "--version" || command == "-V" => {
+    const HELP: &str = "Usage: smi-agent [command]\n  (no command)       Run the worker\n  install [--force]  Prompt for a token and save configuration (--force replaces it)\n  test               Check router health, catalog and local model match without taking work\n  stats              Show local provider, model count and model IDs without polling\n  update             Install the latest release\n  --version          Show version\n  --help             Show this help";
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let result: Result<(), String> = match args.as_slice() {
+        [] => run(false).await.map_err(String::from),
+        [c] if c == "install" => setup::install(false).map_err(String::from),
+        [c, f] if c == "install" && f == "--force" => setup::install(true).map_err(String::from),
+        [c] if c == "test" => run(true).await.map_err(String::from),
+        [c] if c == "stats" => stats().await.map_err(String::from),
+        [c] if c == "update" => updater::update().await,
+        [c] if c == "--version" || c == "-V" => {
             println!("smi-agent {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
-        Some(command) if command == "--help" || command == "-h" => {
-            println!("Usage: smi-agent [update|--version|--help]");
+        [c] if c == "--help" || c == "-h" => {
+            println!("{HELP}");
+            Ok(())
         }
-        Some(_) => {
-            eprintln!("Usage: smi-agent [update|--version|--help]");
-            std::process::exit(2);
-        }
+        _ => Err(HELP.into()),
+    };
+    if let Err(msg) = result {
+        eprintln!("smi-agent: {msg}");
+        std::process::exit(2);
     }
+}
+
+async fn stats() -> Result<(), Error> {
+    let saved = setup::read()?;
+    let origin = env::var("SMI_LOCAL_URL")
+        .ok()
+        .or_else(|| saved.get("SMI_LOCAL_URL").cloned())
+        .map(|s| local_origin(&s))
+        .transpose()?;
+    let backend = detect_local(&client(5)?, origin.as_ref()).await?;
+    println!(
+        "Provider: {}\nEndpoint: {}\nAvailable models: {}",
+        if backend.provider == Provider::Ollama {
+            "Ollama"
+        } else {
+            "OpenAI-compatible"
+        },
+        backend.chat,
+        backend.models.len()
+    );
+    for model in backend.models {
+        println!("  {model}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
