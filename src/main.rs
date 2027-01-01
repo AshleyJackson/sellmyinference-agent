@@ -395,6 +395,73 @@ async fn wanted_models(http: &Client, url: Url) -> Result<Catalog, Error> {
     })
 }
 
+fn valid_tool_call(call: &Value) -> bool {
+    call.as_object().is_some_and(|call| {
+        call.get("id").and_then(Value::as_str).is_some()
+            && call.get("type").and_then(Value::as_str) == Some("function")
+            && call
+                .get("function")
+                .and_then(Value::as_object)
+                .is_some_and(|function| {
+                    function.get("name").and_then(Value::as_str).is_some()
+                        && function
+                            .get("arguments")
+                            .is_some_and(|args| args.is_string() || args.is_object())
+                })
+    })
+}
+
+fn valid_message(message: &Value) -> bool {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let role = message["role"].as_str();
+    let has_calls = message.get("tool_calls").is_some() || message.get("function_call").is_some();
+    if !matches!(
+        role,
+        Some("system" | "developer" | "user" | "assistant" | "tool" | "function")
+    ) || fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "role"
+                | "content"
+                | "name"
+                | "tool_call_id"
+                | "tool_calls"
+                | "function_call"
+                | "refusal"
+                | "reasoning"
+                | "reasoning_content"
+        )
+    }) {
+        return false;
+    }
+    let content_valid = message["content"].is_string()
+        || (message["content"].is_null() && has_calls)
+        || message["content"].as_array().is_some_and(|parts| {
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    part.as_object().is_some_and(|p| p.len() == 2)
+                        && part["type"] == "text"
+                        && part["text"].is_string()
+                })
+        });
+    if !content_valid
+        || (role == Some("tool") && message["tool_call_id"].as_str().is_none())
+        || message.get("tool_calls").is_some_and(|calls| {
+            !calls
+                .as_array()
+                .is_some_and(|calls| calls.iter().all(valid_tool_call))
+        })
+        || message
+            .get("function_call")
+            .is_some_and(|call| !call.is_string() && !call.is_object())
+    {
+        return false;
+    }
+    true
+}
+
 fn allowed(body: &Value, model: &str) -> bool {
     let Some(fields) = body.as_object() else {
         return false;
@@ -405,22 +472,27 @@ fn allowed(body: &Value, model: &str) -> bool {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return false;
     };
-    if messages.is_empty()
-        || messages.len() > 256
-        || !messages.iter().all(|m| {
-            m.as_object().is_some_and(|o| o.len() == 2)
-                && matches!(
-                    m["role"].as_str(),
-                    Some("system" | "developer" | "user" | "assistant")
-                )
-                && m["content"].is_string()
-        })
-    {
+    if messages.is_empty() || messages.len() > 256 || !messages.iter().all(valid_message) {
         return false;
     }
     fields.iter().all(|(key, v)| match key.as_str() {
         "model" | "messages" => true,
-        "stream" => v.as_bool() == Some(false),
+        "stream" => v.is_boolean(),
+        "stream_options" => {
+            body["stream"] == true
+                && v.as_object().is_some_and(|options| {
+                    options
+                        .iter()
+                        .all(|(key, value)| key == "include_usage" && value.is_boolean())
+                })
+        }
+        "tools" | "functions" => v
+            .as_array()
+            .is_some_and(|tools| tools.iter().all(Value::is_object)),
+        "tool_choice" | "function_call" => v.is_string() || v.is_object(),
+        "parallel_tool_calls" => v.is_boolean(),
+        "chat_template_kwargs" => v.is_object(),
+        "store" => v.is_boolean(),
         "n" => v.as_u64() == Some(1),
         "max_tokens" | "max_completion_tokens" => {
             v.as_u64().is_some_and(|n| (1..=131072).contains(&n))
@@ -444,7 +516,7 @@ fn ollama_request(body: &Value, model: &str) -> Value {
     let mut request = json!({
         "model": model,
         "messages": body["messages"],
-        "stream": false
+        "stream": body["stream"] == true
     });
     let mut options = serde_json::Map::new();
     for (source, target) in [
@@ -461,6 +533,11 @@ fn ollama_request(body: &Value, model: &str) -> Value {
     if !options.is_empty() {
         request["options"] = Value::Object(options);
     }
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+        if let Some(value) = body.get(key) {
+            request[key] = value.clone();
+        }
+    }
     request
 }
 
@@ -468,43 +545,89 @@ fn ollama_completion(body: &Value) -> Option<Value> {
     if body["done"] != true || body.get("error").is_some() {
         return None;
     }
-    let reason = match body.get("done_reason") {
-        // Older Ollama versions do not distinguish a natural stop from truncation.
-        None => "length",
-        Some(value) => match value.as_str()? {
-            reason @ ("stop" | "length") => reason,
-            _ => return None,
-        },
-    };
     let message = body["message"].as_object()?;
-    let content = message.get("content")?.as_str()?;
+    let content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let has_content = !content.trim().is_empty();
+    let calls: Vec<Value> = if let Some(list) = message.get("tool_calls").and_then(Value::as_array)
+    {
+        list.iter()
+            .map(|call| {
+                let function = call.get("function")?.as_object()?;
+                let name = function.get("name")?.as_str()?;
+                let args = function.get("arguments")?;
+                let arguments = if let Some(text) = args.as_str() {
+                    text.to_owned()
+                } else {
+                    serde_json::to_string(args).ok()?
+                };
+                let fallback_id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call_{fallback_id:x}"));
+                Some(json!({
+                    "id":id,
+                    "type":"function",
+                    "function":{"name":name,"arguments":arguments}
+                }))
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let has_calls = !calls.is_empty();
     if message.get("role")?.as_str()? != "assistant"
-        || content.trim().is_empty()
+        || (!has_content && !has_calls)
         || !message.iter().all(|(key, value)| match key.as_str() {
             "role" | "content" => true,
-            "images" | "tool_calls" => {
-                value.is_null() || value.as_array().is_some_and(Vec::is_empty)
-            }
+            "images" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+            "tool_calls" => value.is_null() || value.is_array(),
             "thinking" => value.is_null() || value == "",
             _ => false,
         })
     {
         return None;
     }
+    let finish_reason = if has_calls {
+        "tool_calls"
+    } else {
+        match body.get("done_reason") {
+            // Older Ollama versions do not distinguish a natural stop from truncation.
+            None => "length",
+            Some(value) => match value.as_str()? {
+                reason @ ("stop" | "length") => reason,
+                _ => return None,
+            },
+        }
+    };
+    let mut output_message = json!({
+        "role":"assistant",
+        "content":if has_content {json!(content)} else {Value::Null}
+    });
+    if has_calls {
+        output_message["tool_calls"] = Value::Array(calls);
+    }
     Some(json!({"choices":[{
-        "message":{"role":"assistant","content":content},
-        "finish_reason":reason
+        "message":output_message,
+        "finish_reason":finish_reason
     }]}))
 }
 
-async fn forward(
+async fn local_response(
     http: &Client,
     cfg: &Config,
     backend: &LocalBackend,
     body: &Value,
-) -> (u16, Value) {
+) -> Result<Response, (u16, Value)> {
     if !allowed(body, &cfg.model) {
-        return (400, error("unsupported chat request"));
+        return Err((400, error("unsupported chat request")));
     }
     let request = if backend.provider == Provider::Ollama {
         ollama_request(body, &cfg.native_model)
@@ -517,20 +640,25 @@ async fn forward(
     };
     let response = match http.post(backend.chat.clone()).json(&request).send().await {
         Ok(r) => r,
-        Err(e) if e.is_timeout() => return (504, error("local model timed out")),
-        Err(_) => return (502, error("local model unavailable")),
+        Err(e) if e.is_timeout() => return Err((504, error("local model timed out"))),
+        Err(_) => return Err((502, error("local model unavailable"))),
     };
     let status = response.status();
     if !status.is_success() {
-        return (
+        return Err((
             if status.is_client_error() || status.is_server_error() {
                 status.as_u16()
             } else {
                 502
             },
             error("local model rejected request"),
-        );
+        ));
     }
+    Ok(response)
+}
+
+async fn completion(response: Response, backend: &LocalBackend) -> (u16, Value) {
+    let status = response.status();
     let obj = bounded(response, LOCAL_LIMIT)
         .await
         .ok()
@@ -573,7 +701,35 @@ async fn cycle(
     if job.id.is_empty() || job.id.len() > 256 || job.id.chars().any(char::is_control) {
         return Err("invalid job id");
     }
-    let (status, body) = forward(local, cfg, backend, &job.body).await;
+    let (status, body) = match local_response(local, cfg, backend, &job.body).await {
+        Ok(response) if job.body["stream"] == true => {
+            if !job.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+                return Err("invalid stream job ID");
+            }
+            let format = if backend.provider == Provider::Ollama {
+                "ollama"
+            } else {
+                "openai"
+            };
+            let url = cfg
+                .router
+                .join(&format!("/agent/stream/{}/{format}", job.id))
+                .expect("validated job ID");
+            let ack = router
+                .post(url)
+                .header(reqwest::header::AUTHORIZATION, cfg.auth.clone())
+                .body(reqwest::Body::wrap_stream(response.bytes_stream()))
+                .send()
+                .await
+                .map_err(|_| "stream delivery unconfirmed")?;
+            if !ack.status().is_success() {
+                return Err("router rejected stream");
+            }
+            return Ok(true);
+        }
+        Ok(response) => completion(response, backend).await,
+        Err(result) => result,
+    };
     let result = json!({"id":job.id, "status":status, "body":body});
     let ack = post("/agent/result")
         .json(&result)
@@ -930,17 +1086,20 @@ mod tests {
         let base = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
         assert!(allowed(&base, "m"));
         for (key, value) in [
-            ("stream", json!(true)),
             ("stream", json!("false")),
             ("model", json!("m2")),
             ("url", json!("http://elsewhere")),
-            ("tools", json!([])),
+            ("tools", json!("not-an-array")),
+            ("tools", json!([42])),
+            ("tool_choice", json!([1])),
             ("messages", json!([{"role":"user","content":[]}])),
             (
                 "messages",
                 json!([{"role":"user","content":"hi","extra":true}]),
             ),
             ("messages", json!([])),
+            ("messages", json!([{"role":"tool","content":"x"}])),
+            ("messages", json!([{"role":"assistant","content":null}])),
             ("temperature", json!(2.1)),
             ("top_p", json!(-0.1)),
             ("n", json!(2)),
@@ -963,5 +1122,73 @@ mod tests {
             valid[key] = value;
         }
         assert!(allowed(&valid, "m"));
+        valid["stream"] = json!(true);
+        valid["stream_options"] = json!({"include_usage":true});
+        valid["store"] = json!(false);
+        assert!(allowed(&valid, "m"));
+        valid["messages"] = json!([{
+            "role":"developer",
+            "content":[{"type":"text","text":"hi"}]
+        }]);
+        assert!(allowed(&valid, "m"));
+        assert_eq!(ollama_request(&valid, "native")["stream"], true);
+    }
+
+    #[test]
+    fn accepts_tool_definitions_and_tool_messages() {
+        let tool = json!({
+            "type":"function",
+            "function":{"name":"get_weather","description":"Get weather","parameters":{
+                "type":"object","properties":{"city":{"type":"string"}},"required":["city"]
+            }}
+        });
+        let body = json!({
+            "model":"m",
+            "messages":[
+                {"role":"system","content":"You have tools."},
+                {"role":"user","content":"What is the weather in London?"},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"London\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"15C rainy"}
+            ],
+            "tools":[tool],
+            "tool_choice":"auto",
+            "parallel_tool_calls":false
+        });
+        assert!(allowed(&body, "m"));
+        let forwarded = ollama_request(&body, "m");
+        assert_eq!(forwarded["tools"], json!([tool]));
+        assert_eq!(forwarded["tool_choice"], json!("auto"));
+        assert_eq!(forwarded["parallel_tool_calls"], json!(false));
+    }
+
+    #[test]
+    fn translates_ollama_tool_calls_to_openai() {
+        let body = json!({
+            "done":true,
+            "done_reason":"stop",
+            "message":{
+                "role":"assistant",
+                "content":null,
+                "tool_calls":[
+                    {"function":{"name":"get_weather","arguments":{"city":"London"}}}
+                ]
+            }
+        });
+        let result = ollama_completion(&body).unwrap();
+        assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(result["choices"][0]["message"]["content"], Value::Null);
+        let calls = result["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            json!({"city":"London"}).to_string()
+        );
     }
 }

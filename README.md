@@ -118,31 +118,39 @@ export SMI_INSTANCE_TOKEN
 2. Authenticated `POST /agent/poll` advertises only `{model}`. HTTP 204 means
    idle. HTTP 200 contains `{id,body}`. The next poll starts only after the job
    and its result submission finish. Router requests time out after 60 seconds.
-3. Ollama is detected through `/api/tags` and receives native nonstreaming
+3. Ollama is detected through `/api/tags` and receives native
    requests at `/api/chat`. vLLM, SGLang and other OpenAI-compatible servers
    are detected through `/v1/models` and receive requests at
    `/v1/chat/completions`. When the match came from an alias, the forwarded
    request carries the local name while the router still meters the canonical
    ID. The local request timeout is 50 seconds. Neither
    client follows redirects or uses proxies. The token is never sent locally.
-4. Authenticated `POST /agent/result` sends `{id,status,body}`. The router
+4. For `stream:true`, the agent opens one authenticated streaming POST to
+   `/agent/stream/{id}/ollama` or `/agent/stream/{id}/openai` and forwards local
+   NDJSON or SSE bytes as they arrive. For non-streaming results and pre-stream
+   errors, authenticated `POST /agent/result` sends `{id,status,body}`. The router
    meters usage independently of the agent. Invalid jobs
    with a usable ID get a 400 result; local failures get a bounded error object.
    Transport and router errors back off from 1 to 30 seconds. The agent does
    not rerun inference or resubmit an unacknowledged result. No jobs are
    persisted; stopping the agent can interrupt a job.
 
-The agent's local request validator supports `model` and 1–256 text `messages` (only `role` and string
-`content`; roles: system, developer, user, assistant). Optional fields:
-`stream:false`, `n:1`, `temperature` (0–2), `top_p` (0–1), `max_tokens` or
-`max_completion_tokens` (1–131072), and `stop` (string or up to four strings).
-Other fields, tools, media and remote URLs as content parts are rejected.
-Poll envelopes are limited to 256 KiB and local response bodies to 1 MiB,
-including responses without a declared length. Configure the model server's
+The agent's local request validator supports `model` and 1–256 text `messages` (roles: system, developer, user, assistant, tool, function; content may be a string, a text-only array of `{type:"text",text:string}` parts, or null when the message carries `tool_calls` or `function_call`). Optional fields:
+`stream` (boolean; omitted means non-streaming), `stream_options` with boolean `include_usage` when streaming,
+`store` (boolean), `n:1`, `temperature` (0–2), `top_p` (0–1), `max_tokens` or
+`max_completion_tokens` (1–131072), `stop` (string or up to four strings),
+`tools` (array of objects), `tool_choice` (string or object), `parallel_tool_calls` (boolean),
+`functions` (array of objects), `function_call` (string or object), and `chat_template_kwargs` (object).
+Media parts and remote URLs as content parts are rejected.
+Tool-call responses from the local model are forwarded to the router in OpenAI format;
+Ollama tool calls are translated.
+Poll envelopes are limited to 256 KiB and non-streaming local response bodies to 1 MiB.
+For streams the router accepts at most 8 MiB of framing and 1 MiB of visible text.
+Configure the model server's
 own context and generation limits as well. Logs omit prompts, tokens and
 response bodies.
 
-The public [router API](https://github.com/AshleyJackson/sellmyinference-router#wire-protocol) accepts a narrower subset: use `system`, `user` or `assistant`, use `max_tokens` for an output limit, and omit `n`. Only successful router-metered requests count toward earnings. Your instances combine under one seller account; there is no hourly rate. See [how settlement works](https://github.com/AshleyJackson/sellmyinference-web#how-the-75-works) for eligibility, dates, and payout approval.
+The public [router API](https://github.com/AshleyJackson/sellmyinference-router#wire-protocol) forwards accepted request bodies unchanged, including tool definitions and tool-result messages. Only successful router-metered requests count toward earnings. Your instances combine under one seller account; there is no hourly rate. See [how settlement works](https://github.com/AshleyJackson/sellmyinference-web#how-the-75-works) for eligibility, dates, and payout approval.
 
 ## Run on startup
 

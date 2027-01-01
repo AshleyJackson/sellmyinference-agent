@@ -25,7 +25,7 @@ ollama_cases = [
 ]
 jobs = [
     (base, 200),
-    ({**base, "stream": True}, 400),
+    ({**base, "stream": "yes"}, 400),
     ({**base, "model": "another-model"}, 400),
     ({**base, "n": 1}, 502),
     ({**base, "temperature": 1}, 502),
